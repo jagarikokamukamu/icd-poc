@@ -1,0 +1,38 @@
+[project]
+site_name = "TCP/UDP Binary ICD PoC"
+site_description = "YAML ICDを単一情報源としたC++20 TCP/UDP通信の設計〜テスト一貫化PoC"
+site_url = "https://jagarikokamukamu.github.io/icd-poc/"
+repo_url = "https://github.com/jagarikokamukamu/icd-poc"
+docs_dir = "docs"
+site_dir = "site"
+dev_addr = "0.0.0.0:8000"
+
+nav = [
+    { "概要" = "index.md" },
+    { "設計ベストプラクティス" = [
+        { "ICD駆動設計とZero-Allocation Codec" = "design/icd_and_codec.md" },
+        { "Sans-I/O分離とPOSIXトランスポート" = "design/sans_io_and_posix.md" }
+    ]},
+    { "テスト・検証戦略" = [
+        { "4層自動検証パイプライン" = "testing/verification_strategy.md" }
+    ]},
+    { "自動生成リファレンス" = [
+        { "ICD通信仕様書" = "generated/icd_spec.md" }
+    ]}
+]
+
+[project.theme]
+variant = "modern"
+language = "ja"
+
+[project.markdown_extensions]
+admonition = {}
+tables = {}
+"pymdownx.details" = {}
+"pymdownx.highlight" = {}
+"pymdownx.inlinehilite" = {}
+
+[[project.markdown_extensions.pymdownx.superfences.custom_fences]]
+name = "mermaid"
+class = "mermaid"
+format = "pymdownx.superfences.fence_code_format"

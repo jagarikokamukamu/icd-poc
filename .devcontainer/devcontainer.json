@@ -1,0 +1,17 @@
+{
+  "name": "ICD PoC C++20 Dev Environment",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "workspaceFolder": "/workspace",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "forwardPorts": [8000],
+  "portsAttributes": {
+    "8000": {
+      "label": "Zensical Docs Preview",
+      "onAutoForward": "notify"
+    }
+  },
+  "postCreateCommand": "uv sync --no-build-isolation || uv sync"
+}

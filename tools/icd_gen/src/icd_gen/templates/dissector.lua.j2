@@ -1,0 +1,157 @@
+-- Auto-generated Wireshark Lua Dissector from ICD YAML. DO NOT EDIT MANUALLY.
+local proto = Proto("{{ spec.protocol.dissector_name }}", "{{ spec.protocol.name }}")
+
+local MSG_NAMES = {
+{% for msg in messages %}
+    [{{ "0x%02X" | format(msg.msg_id) }}] = "{{ msg.name }}",
+{% endfor %}
+}
+
+{% for en in enums %}
+local ENUM_{{ en.name | upper }} = {
+{% for v in en.values %}
+    [{{ v.value }}] = "{{ v.name }}",
+{% endfor %}
+}
+{% endfor %}
+
+-- Header & Footer fields
+local pf_sync        = ProtoField.uint16("{{ spec.protocol.dissector_name }}.sync", "Sync Word", base.HEX)
+local pf_version     = ProtoField.uint8("{{ spec.protocol.dissector_name }}.version", "Version", base.DEC)
+local pf_msg_id      = ProtoField.uint8("{{ spec.protocol.dissector_name }}.msg_id", "Message ID", base.HEX, MSG_NAMES)
+local pf_seq_num     = ProtoField.uint16("{{ spec.protocol.dissector_name }}.seq_num", "Sequence Number", base.DEC)
+local pf_payload_len = ProtoField.uint16("{{ spec.protocol.dissector_name }}.payload_len", "Payload Length", base.DEC)
+local pf_crc16       = ProtoField.uint16("{{ spec.protocol.dissector_name }}.crc16", "CRC-16-CCITT", base.HEX)
+local pf_crc_valid   = ProtoField.bool("{{ spec.protocol.dissector_name }}.crc_valid", "CRC Valid")
+
+-- Payload & Bitfield ProtoFields
+{% for pf in lua_proto_fields %}
+local {{ pf.var_name }} = {{ pf.decl }}
+{% endfor %}
+
+proto.fields = {
+    pf_sync,
+    pf_version,
+    pf_msg_id,
+    pf_seq_num,
+    pf_payload_len,
+    pf_crc16,
+    pf_crc_valid,
+{% for pf in lua_proto_fields %}
+    {{ pf.var_name }},
+{% endfor %}
+}
+
+local function crc16_ccitt(tvb_range)
+    local crc = 0xFFFF
+    local bytes = tvb_range:bytes()
+    for i = 0, bytes:len() - 1 do
+        local b = bytes:get_index(i)
+        crc = bit32.bxor(crc, bit32.lshift(b, 8))
+        for _ = 1, 8 do
+            if bit32.band(crc, 0x8000) ~= 0 then
+                crc = bit32.band(bit32.bxor(bit32.lshift(crc, 1), 0x1021), 0xFFFF)
+            else
+                crc = bit32.band(bit32.lshift(crc, 1), 0xFFFF)
+            end
+        end
+    end
+    return crc
+end
+
+local function dissect_payload(msg_id, tvbuf, offset, payload_len, tree)
+{% for msg in messages %}
+    {% if not loop.first %}else{% endif %}if msg_id == {{ "0x%02X" | format(msg.msg_id) }} then
+        local p_tree = tree:add(proto, tvbuf(offset, payload_len), "{{ msg.name }} Payload")
+        local cur = offset
+{{ msg.lua_dissect_body }}
+{% endfor %}
+    end
+end
+
+local function dissect_one_frame(tvbuf, pinfo, root_tree, offset, is_tcp)
+    local rem = tvbuf:len() - offset
+    if rem < 8 then
+        if is_tcp then
+            pinfo.desegment_offset = offset
+            pinfo.desegment_len = DESEGMENT_ONE_MORE_SEGMENT
+            return -1
+        end
+        return 0
+    end
+
+    local sync = tvbuf(offset, 2):uint()
+    if sync ~= {{ "0x%04X" | format(spec.protocol.sync_word) }} then
+        return 1
+    end
+
+    local payload_len = tvbuf(offset + 6, 2):uint()
+    local frame_len = 8 + payload_len + 2
+    if rem < frame_len then
+        if is_tcp then
+            pinfo.desegment_offset = offset
+            pinfo.desegment_len = frame_len - rem
+            return -1
+        end
+        return 0
+    end
+
+    pinfo.cols.protocol = "{{ spec.protocol.dissector_name | upper }}"
+    local msg_id = tvbuf(offset + 3, 1):uint()
+    local seq_num = tvbuf(offset + 4, 2):uint()
+    local msg_name = MSG_NAMES[msg_id] or string.format("Unknown(0x%02X)", msg_id)
+    pinfo.cols.info = string.format("%s Seq=%d Len=%d", msg_name, seq_num, payload_len)
+
+    local subtree = root_tree:add(proto, tvbuf(offset, frame_len),
+        string.format("{{ spec.protocol.name }} - %s (Seq=%d)", msg_name, seq_num))
+
+    subtree:add(pf_sync, tvbuf(offset, 2))
+    subtree:add(pf_version, tvbuf(offset + 2, 1))
+    subtree:add(pf_msg_id, tvbuf(offset + 3, 1))
+    subtree:add(pf_seq_num, tvbuf(offset + 4, 2))
+    subtree:add(pf_payload_len, tvbuf(offset + 6, 2))
+
+    if payload_len > 0 then
+        dissect_payload(msg_id, tvbuf, offset + 8, payload_len, subtree)
+    end
+
+    local expected_crc = tvbuf(offset + 8 + payload_len, 2):uint()
+    local actual_crc = crc16_ccitt(tvbuf(offset, 8 + payload_len))
+    subtree:add(pf_crc16, tvbuf(offset + 8 + payload_len, 2))
+    local crc_item = subtree:add(pf_crc_valid, tvbuf(offset + 8 + payload_len, 2), expected_crc == actual_crc)
+    crc_item:set_generated()
+
+    return frame_len
+end
+
+function proto.dissector(tvbuf, pinfo, root_tree)
+    local total = tvbuf:len()
+    if total == 0 then
+        return 0
+    end
+
+    -- Detect TCP vs UDP via port_type (2 == PT_TCP in Wireshark)
+    local is_tcp = (pinfo.port_type == 2)
+    if is_tcp then
+        local offset = 0
+        while offset < total do
+            local consumed = dissect_one_frame(tvbuf, pinfo, root_tree, offset, true)
+            if consumed < 0 then
+                return
+            elseif consumed == 0 then
+                break
+            else
+                offset = offset + consumed
+            end
+        end
+        return offset
+    else
+        return dissect_one_frame(tvbuf, pinfo, root_tree, 0, false)
+    end
+end
+
+local tcp_port_table = DissectorTable.get("tcp.port")
+tcp_port_table:add({{ spec.protocol.default_tcp_port }}, proto)
+
+local udp_port_table = DissectorTable.get("udp.port")
+udp_port_table:add({{ spec.protocol.default_udp_port }}, proto)

@@ -1,0 +1,113 @@
+# {{ spec.protocol.name }} 通信仕様書 (ICD)
+
+!!! info "自動生成ドキュメント"
+    本ページは単一情報源である `icd/device_protocol.yaml` から `icd-gen` によって自動生成されています。手動で編集しないでください。
+
+## 1. プロトコル基本パラメータ
+
+| 項目 | 設定値 | 備考 |
+| :--- | :--- | :--- |
+| プロトコル名 | `{{ spec.protocol.name }}` | C++名前空間: `{{ spec.protocol.namespace }}` |
+| 同期ワード (`sync`) | `{{ "0x%04X" | format(spec.protocol.sync_word) }}` | Big-Endian 固定 2 Byte |
+| プロトコルバージョン | `{{ spec.protocol.version }}` | 非互換変更時にインクリメント |
+| 最大ペイロード長 | `{{ spec.protocol.max_payload_size }}` Byte | 最大フレーム長: `{{ spec.protocol.max_payload_size + 10 }}` Byte |
+| 標準TCPポート | `{{ spec.protocol.default_tcp_port }}` | 制御コマンド・ACK・Heartbeat |
+| 標準UDPポート | `{{ spec.protocol.default_udp_port }}` | 高周期テレメトリ配信 |
+| 誤り検出符号 | `{{ spec.protocol.crc }}` | 多項式 `0x1021`, 初期値 `0xFFFF`, 反転なし |
+
+## 2. 共通フレーム構造
+
+TCPストリームおよびUDPデータグラムの双方で同一のフレーム構造を使用します。
+
+```mermaid
+flowchart LR
+    SYNC["sync (2B, BE)\n0xAA55"] --> VER["version (1B)\n0x01"]
+    VER --> ID["msg_id (1B)\n電文ID"]
+    ID --> SEQ["seq_num (2B, BE)\nシーケンス番号"]
+    SEQ --> LEN["payload_len (2B, BE)\nペイロード長 N"]
+    LEN --> PAYLOAD["payload (N Byte)\n電文固有データ"]
+    PAYLOAD --> CRC["crc16 (2B, BE)\nCRC-16-CCITT"]
+```
+
+| バイトオフセット | フィールド | サイズ | 型 / エンディアン | 説明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `0..1` | `sync` | 2 B | `uint16` (BE) | フレーム先頭を示す同期ワード (`{{ "0x%04X" | format(spec.protocol.sync_word) }}`) |
+| `2` | `version` | 1 B | `uint8` | プロトコルバージョン (`{{ spec.protocol.version }}`) |
+| `3` | `msg_id` | 1 B | `uint8` | 電文識別子 |
+| `4..5` | `seq_num` | 2 B | `uint16` (BE) | チャネルごとの送信シーケンス番号 |
+| `6..7` | `payload_len` | 2 B | `uint16` (BE) | 後続ペイロードのバイト長 (`0` 〜 `{{ spec.protocol.max_payload_size }}`) |
+| `8..8+N-1` | `payload` | `N` B | 可変 | 電文ごとのペイロード部 |
+| `8+N..8+N+1` | `crc16` | 2 B | `uint16` (BE) | オフセット `0` 〜 `8+N-1` に対する CRC-16-CCITT |
+
+## 3. 列挙型 (Enums)
+
+{% for en in enums %}
+### `{{ en.name }}` (`{{ en.underlying_type }}`)
+
+{{ en.description }}
+
+| 識別名 | 値 (10進 / 16進) | 説明 |
+| :--- | :--- | :--- |
+{% for v in en.values %}
+| `{{ v.name }}` | `{{ v.value }}` (`{{ "0x%02X" | format(v.value) }}`) | {{ v.description }} |
+{% endfor %}
+
+{% endfor %}
+
+## 4. ビットフィールド型 (Bitfields)
+
+{% for bf in bitfields %}
+### `{{ bf.name }}` (`{{ bf.underlying_type }}`)
+
+{{ bf.description }}
+
+| ビット範囲 | フィールド名 | ビット幅 | 説明 |
+| :--- | :--- | :--- | :--- |
+{% for f in bf.fields %}
+| `bit {{ f.bit_offset }}{% if f.bit_width > 1 %}..{{ f.bit_offset + f.bit_width - 1 }}{% endif %}` | `{{ f.name }}` | {{ f.bit_width }} bit | {{ f.description }} |
+{% endfor %}
+
+{% endfor %}
+
+## 5. 複合構造体 (Structs)
+
+{% for st in structs %}
+### `{{ st.name }}`
+
+{{ st.description }}
+
+| 相対オフセット | フィールド名 | 型 | エンディアン | 値域制約 | 説明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+{% for f in st.doc_fields %}
+| `{{ f.offset_str }}` | `{{ f.name }}` | `{{ f.type_str }}` | {{ f.endian_str }} | {{ f.range_str }} | {{ f.description }} |
+{% endfor %}
+
+{% endfor %}
+
+## 6. 電文一覧とペイロード詳細
+
+### 電文サマリ
+
+| 電文名 | `msg_id` | チャネル | 方向 | ペイロード長 | 概要 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+{% for msg in messages %}
+| `{{ msg.name }}` | `{{ "0x%02X" | format(msg.msg_id) }}` | `{{ msg.channel }}` | `{{ msg.direction }}` | {{ msg.size_str }} | {{ msg.description }} |
+{% endfor %}
+
+{% for msg in messages %}
+---
+
+### `{{ msg.name }}` (`msg_id = {{ "0x%02X" | format(msg.msg_id) }}`)
+
+- **チャネル**: `{{ msg.channel }}`
+- **通信方向**: `{{ msg.direction }}`
+- **ペイロードサイズ**: {{ msg.size_str }}
+- **概要**: {{ msg.description }}
+
+| ペイロード内オフセット | フィールド名 | 型 | エンディアン | 値域 / 上限 | 説明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+{% for f in msg.doc_fields %}
+| `{{ f.offset_str }}` | `{{ f.name }}` | `{{ f.type_str }}` | {{ f.endian_str }} | {{ f.range_str }} | {{ f.description }} |
+{% endfor %}
+
+{% endfor %}

@@ -1,0 +1,433 @@
+// Auto-generated from ICD YAML. DO NOT EDIT MANUALLY.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <variant>
+
+#include "icd_poc/core/byte_io.hpp"
+#include "icd_poc/core/crc16.hpp"
+#include "icd_poc/core/error.hpp"
+#include "icd_poc/core/result.hpp"
+
+namespace {{ spec.protocol.namespace }} {
+
+inline constexpr uint16_t kSyncWord = {{ "0x%04XU" | format(spec.protocol.sync_word) }};
+inline constexpr uint8_t kProtocolVersion = {{ spec.protocol.version }}U;
+inline constexpr std::size_t kHeaderSize = 8U;
+inline constexpr std::size_t kCrcSize = 2U;
+inline constexpr std::size_t kMaxPayloadSize = {{ spec.protocol.max_payload_size }}U;
+inline constexpr std::size_t kMaxFrameSize = kHeaderSize + kMaxPayloadSize + kCrcSize;
+inline constexpr uint16_t kDefaultTcpPort = {{ spec.protocol.default_tcp_port }}U;
+inline constexpr uint16_t kDefaultUdpPort = {{ spec.protocol.default_udp_port }}U;
+
+enum class MsgId : uint8_t {
+{% for msg in spec.messages %}
+    {{ msg.name }} = {{ "0x%02XU" | format(msg.msg_id) }},
+{% endfor %}
+};
+
+[[nodiscard]] constexpr bool is_valid_msg_id(uint8_t raw) noexcept {
+    switch (raw) {
+{% for msg in spec.messages %}
+        case {{ "0x%02XU" | format(msg.msg_id) }}:
+{% endfor %}
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct FrameHeader {
+    uint16_t sync = kSyncWord;
+    uint8_t version = kProtocolVersion;
+    MsgId msg_id = MsgId::{{ spec.messages[0].name }};
+    uint16_t seq_num = 0U;
+    uint16_t payload_len = 0U;
+
+    constexpr bool operator==(const FrameHeader&) const noexcept = default;
+};
+
+constexpr ::icd_poc::Result<void> encode_header(
+    const FrameHeader& hdr,
+    ::icd_poc::ByteWriter& writer) noexcept {
+    if (auto r = writer.write_u16_be(hdr.sync); r.is_err()) {
+        return r;
+    }
+    if (auto r = writer.write_u8(hdr.version); r.is_err()) {
+        return r;
+    }
+    if (auto r = writer.write_u8(static_cast<uint8_t>(hdr.msg_id)); r.is_err()) {
+        return r;
+    }
+    if (auto r = writer.write_u16_be(hdr.seq_num); r.is_err()) {
+        return r;
+    }
+    return writer.write_u16_be(hdr.payload_len);
+}
+
+constexpr ::icd_poc::Result<FrameHeader> decode_header(::icd_poc::ByteReader& reader) noexcept {
+    auto sync_r = reader.read_u16_be();
+    if (sync_r.is_err()) {
+        return ::icd_poc::Result<FrameHeader>::err(sync_r.error());
+    }
+    if (sync_r.value() != kSyncWord) {
+        return ::icd_poc::Result<FrameHeader>::err(::icd_poc::ErrorCode::InvalidSync);
+    }
+
+    auto ver_r = reader.read_u8();
+    if (ver_r.is_err()) {
+        return ::icd_poc::Result<FrameHeader>::err(ver_r.error());
+    }
+    if (ver_r.value() != kProtocolVersion) {
+        return ::icd_poc::Result<FrameHeader>::err(::icd_poc::ErrorCode::UnsupportedVersion);
+    }
+
+    auto id_r = reader.read_u8();
+    if (id_r.is_err()) {
+        return ::icd_poc::Result<FrameHeader>::err(id_r.error());
+    }
+    if (!is_valid_msg_id(id_r.value())) {
+        return ::icd_poc::Result<FrameHeader>::err(::icd_poc::ErrorCode::UnknownMsgId);
+    }
+
+    auto seq_r = reader.read_u16_be();
+    if (seq_r.is_err()) {
+        return ::icd_poc::Result<FrameHeader>::err(seq_r.error());
+    }
+
+    auto len_r = reader.read_u16_be();
+    if (len_r.is_err()) {
+        return ::icd_poc::Result<FrameHeader>::err(len_r.error());
+    }
+    if (len_r.value() > kMaxPayloadSize) {
+        return ::icd_poc::Result<FrameHeader>::err(::icd_poc::ErrorCode::PayloadLengthExceeded);
+    }
+
+    FrameHeader hdr{};
+    hdr.sync = sync_r.value();
+    hdr.version = ver_r.value();
+    hdr.msg_id = static_cast<MsgId>(id_r.value());
+    hdr.seq_num = seq_r.value();
+    hdr.payload_len = len_r.value();
+    return ::icd_poc::Result<FrameHeader>::ok(hdr);
+}
+
+// ============================================================================
+// Enums
+// ============================================================================
+{% for en in enums %}
+enum class {{ en.name }} : {{ en.cpp_underlying }} {
+{% for v in en.values %}
+    {{ v.name }} = {{ v.value }},
+{% endfor %}
+};
+
+[[nodiscard]] constexpr bool is_valid_{{ en.name }}({{ en.cpp_underlying }} raw) noexcept {
+    switch (raw) {
+{% for v in en.values %}
+        case {{ v.value }}:
+{% endfor %}
+            return true;
+        default:
+            return false;
+    }
+}
+
+{% endfor %}
+// ============================================================================
+// ABI-Independent Bitfields
+// ============================================================================
+{% for bf in bitfields %}
+struct {{ bf.name }} {
+    {{ bf.cpp_underlying }} raw = 0U;
+
+{% for f in bf.fields %}
+{% if f.bit_width == 1 %}
+    [[nodiscard]] constexpr bool {{ f.name }}() const noexcept {
+        return ((raw >> {{ f.bit_offset }}U) & 0x1U) != 0U;
+    }
+    constexpr void set_{{ f.name }}(bool v) noexcept {
+        const {{ bf.cpp_underlying }} mask = static_cast<{{ bf.cpp_underlying }}>(1U << {{ f.bit_offset }}U);
+        if (v) {
+            raw = static_cast<{{ bf.cpp_underlying }}>(raw | mask);
+        } else {
+            raw = static_cast<{{ bf.cpp_underlying }}>(raw & static_cast<{{ bf.cpp_underlying }}>(~mask));
+        }
+    }
+{% else %}
+    [[nodiscard]] constexpr {{ bf.cpp_underlying }} {{ f.name }}() const noexcept {
+        return static_cast<{{ bf.cpp_underlying }}>((raw >> {{ f.bit_offset }}U) & {{ f.mask_hex }});
+    }
+    constexpr ::icd_poc::Result<void> set_{{ f.name }}({{ bf.cpp_underlying }} v) noexcept {
+        if (v > {{ f.max_val }}U) {
+            return ::icd_poc::Result<void>::err(::icd_poc::ErrorCode::ValueOutOfRange);
+        }
+        const {{ bf.cpp_underlying }} clear_mask = static_cast<{{ bf.cpp_underlying }}>(
+            ~static_cast<{{ bf.cpp_underlying }}>({{ f.mask_hex }} << {{ f.bit_offset }}U));
+        raw = static_cast<{{ bf.cpp_underlying }}>((raw & clear_mask) | static_cast<{{ bf.cpp_underlying }}>(v << {{ f.bit_offset }}U));
+        return ::icd_poc::Result<void>::ok();
+    }
+{% endif %}
+{% endfor %}
+    constexpr bool operator==(const {{ bf.name }}&) const noexcept = default;
+};
+
+{% endfor %}
+// ============================================================================
+// Composite Structs
+// ============================================================================
+{% for st in structs %}
+struct {{ st.name }} {
+{% for f in st.fields %}
+    {{ f.cpp_type }} {{ f.name }} = {{ f.default_expr }};
+{% endfor %}
+
+    constexpr bool operator==(const {{ st.name }}&) const noexcept = default;
+};
+
+constexpr ::icd_poc::Result<void> encode_{{ st.name }}(
+    const {{ st.name }}& val,
+    ::icd_poc::ByteWriter& writer) noexcept {
+{% for f in st.fields %}
+{{ f.encode_stmt("val." + f.name) }}
+{% endfor %}
+    return ::icd_poc::Result<void>::ok();
+}
+
+constexpr ::icd_poc::Result<{{ st.name }}> decode_{{ st.name }}(
+    ::icd_poc::ByteReader& reader) noexcept {
+    {{ st.name }} out{};
+{% for f in st.fields %}
+{{ f.decode_stmt("out." + f.name, st.name) }}
+{% endfor %}
+    return ::icd_poc::Result<{{ st.name }}>::ok(out);
+}
+
+{% endfor %}
+// ============================================================================
+// Messages
+// ============================================================================
+{% for msg in messages %}
+struct {{ msg.name }} {
+    static constexpr MsgId kMsgId = MsgId::{{ msg.name }};
+{% for f in msg.fields %}
+{% if f.is_array %}
+    static constexpr std::size_t kMax_{{ f.name }} = {{ f.max_length }}U;
+    uint8_t {{ f.name }}_count = 0U;
+    std::array<{{ f.elem_cpp_type }}, {{ f.max_length }}U> {{ f.name }}{};
+{% else %}
+    {{ f.cpp_type }} {{ f.name }} = {{ f.default_expr }};
+{% endif %}
+{% endfor %}
+
+    constexpr bool operator==(const {{ msg.name }}& other) const noexcept {
+{% for f in msg.fields %}
+{% if f.is_array %}
+        if ({{ f.name }}_count != other.{{ f.name }}_count) {
+            return false;
+        }
+        if ({{ f.name }}_count > kMax_{{ f.name }}) {
+            return false;
+        }
+        for (std::size_t i = 0; i < static_cast<std::size_t>({{ f.name }}_count); ++i) {
+            if (!({{ f.name }}[i] == other.{{ f.name }}[i])) {
+                return false;
+            }
+        }
+{% else %}
+        if (!({{ f.name }} == other.{{ f.name }})) {
+            return false;
+        }
+{% endif %}
+{% endfor %}
+        return true;
+    }
+};
+
+constexpr ::icd_poc::Result<void> encode_payload(
+    const {{ msg.name }}& msg,
+    ::icd_poc::ByteWriter& writer) noexcept {
+    (void)msg;
+    (void)writer;
+{% for f in msg.fields %}
+{% if f.is_array %}
+    if (msg.{{ f.name }}_count > {{ msg.name }}::kMax_{{ f.name }}) {
+        return ::icd_poc::Result<void>::err(::icd_poc::ErrorCode::ArrayCountExceeded);
+    }
+    if (auto r = writer.write_u8(msg.{{ f.name }}_count); r.is_err()) {
+        return r;
+    }
+    for (std::size_t i = 0; i < static_cast<std::size_t>(msg.{{ f.name }}_count); ++i) {
+{{ f.elem_encode_stmt("msg." + f.name + "[i]") }}
+    }
+{% else %}
+{{ f.encode_stmt("msg." + f.name) }}
+{% endif %}
+{% endfor %}
+    return ::icd_poc::Result<void>::ok();
+}
+
+constexpr ::icd_poc::Result<{{ msg.name }}> decode_payload_{{ msg.name }}(
+    ::icd_poc::ByteReader& reader) noexcept {
+    {{ msg.name }} out{};
+{% for f in msg.fields %}
+{% if f.is_array %}
+    {
+        auto cnt_r = reader.read_u8();
+        if (cnt_r.is_err()) {
+            return ::icd_poc::Result<{{ msg.name }}>::err(cnt_r.error());
+        }
+        if (cnt_r.value() > {{ msg.name }}::kMax_{{ f.name }}) {
+            return ::icd_poc::Result<{{ msg.name }}>::err(::icd_poc::ErrorCode::ArrayCountExceeded);
+        }
+        out.{{ f.name }}_count = cnt_r.value();
+        for (std::size_t i = 0; i < static_cast<std::size_t>(out.{{ f.name }}_count); ++i) {
+{{ f.elem_decode_stmt("out." + f.name + "[i]", msg.name) }}
+        }
+    }
+{% else %}
+{{ f.decode_stmt("out." + f.name, msg.name) }}
+{% endif %}
+{% endfor %}
+    if (!reader.empty()) {
+        return ::icd_poc::Result<{{ msg.name }}>::err(::icd_poc::ErrorCode::PayloadLengthMismatch);
+    }
+    return ::icd_poc::Result<{{ msg.name }}>::ok(out);
+}
+
+constexpr ::icd_poc::Result<std::size_t> encode_frame(
+    const {{ msg.name }}& msg,
+    uint16_t seq_num,
+    std::span<uint8_t> out) noexcept {
+    if (out.size() < kHeaderSize + kCrcSize) {
+        return ::icd_poc::Result<std::size_t>::err(::icd_poc::ErrorCode::BufferTooSmall);
+    }
+
+    ::icd_poc::ByteWriter payload_writer(
+        out.subspan(kHeaderSize, out.size() - kHeaderSize - kCrcSize));
+    if (auto r = encode_payload(msg, payload_writer); r.is_err()) {
+        return ::icd_poc::Result<std::size_t>::err(r.error());
+    }
+    const std::size_t payload_len = payload_writer.size();
+    if (payload_len > kMaxPayloadSize) {
+        return ::icd_poc::Result<std::size_t>::err(::icd_poc::ErrorCode::PayloadLengthExceeded);
+    }
+
+    FrameHeader hdr{};
+    hdr.sync = kSyncWord;
+    hdr.version = kProtocolVersion;
+    hdr.msg_id = {{ msg.name }}::kMsgId;
+    hdr.seq_num = seq_num;
+    hdr.payload_len = static_cast<uint16_t>(payload_len);
+
+    ::icd_poc::ByteWriter hdr_writer(out.subspan(0U, kHeaderSize));
+    if (auto r = encode_header(hdr, hdr_writer); r.is_err()) {
+        return ::icd_poc::Result<std::size_t>::err(r.error());
+    }
+
+    const uint16_t crc = ::icd_poc::crc16_ccitt(out.subspan(0U, kHeaderSize + payload_len));
+    ::icd_poc::ByteWriter crc_writer(out.subspan(kHeaderSize + payload_len, kCrcSize));
+    if (auto r = crc_writer.write_u16_be(crc); r.is_err()) {
+        return ::icd_poc::Result<std::size_t>::err(r.error());
+    }
+
+    return ::icd_poc::Result<std::size_t>::ok(kHeaderSize + payload_len + kCrcSize);
+}
+
+constexpr ::icd_poc::Result<{{ msg.name }}> decode_frame_{{ msg.name }}(
+    std::span<const uint8_t> frame,
+    uint16_t* out_seq_num = nullptr) noexcept {
+    if (frame.size() < kHeaderSize + kCrcSize) {
+        return ::icd_poc::Result<{{ msg.name }}>::err(::icd_poc::ErrorCode::UnexpectedEof);
+    }
+    ::icd_poc::ByteReader hdr_reader(frame.subspan(0U, kHeaderSize));
+    auto hdr_r = decode_header(hdr_reader);
+    if (hdr_r.is_err()) {
+        return ::icd_poc::Result<{{ msg.name }}>::err(hdr_r.error());
+    }
+    const FrameHeader& hdr = hdr_r.value();
+    if (hdr.msg_id != {{ msg.name }}::kMsgId) {
+        return ::icd_poc::Result<{{ msg.name }}>::err(::icd_poc::ErrorCode::UnknownMsgId);
+    }
+    const std::size_t total_len = kHeaderSize + hdr.payload_len + kCrcSize;
+    if (frame.size() < total_len) {
+        return ::icd_poc::Result<{{ msg.name }}>::err(::icd_poc::ErrorCode::UnexpectedEof);
+    }
+    if (frame.size() > total_len) {
+        return ::icd_poc::Result<{{ msg.name }}>::err(::icd_poc::ErrorCode::TrailingBytes);
+    }
+
+    ::icd_poc::ByteReader crc_reader(frame.subspan(kHeaderSize + hdr.payload_len, kCrcSize));
+    auto expected_crc_r = crc_reader.read_u16_be();
+    if (expected_crc_r.is_err()) {
+        return ::icd_poc::Result<{{ msg.name }}>::err(expected_crc_r.error());
+    }
+    const uint16_t actual_crc = ::icd_poc::crc16_ccitt(frame.subspan(0U, kHeaderSize + hdr.payload_len));
+    if (actual_crc != expected_crc_r.value()) {
+        return ::icd_poc::Result<{{ msg.name }}>::err(::icd_poc::ErrorCode::CrcMismatch);
+    }
+
+    if (out_seq_num != nullptr) {
+        *out_seq_num = hdr.seq_num;
+    }
+
+    ::icd_poc::ByteReader payload_reader(frame.subspan(kHeaderSize, hdr.payload_len));
+    return decode_payload_{{ msg.name }}(payload_reader);
+}
+
+{% endfor %}
+using AnyMessage = std::variant<{% for msg in messages %}{{ msg.name }}{% if not loop.last %}, {% endif %}{% endfor %}>;
+
+struct DecodedFrame {
+    FrameHeader header{};
+    AnyMessage message{};
+};
+
+constexpr ::icd_poc::Result<DecodedFrame> decode_any_frame(
+    std::span<const uint8_t> frame) noexcept {
+    if (frame.size() < kHeaderSize + kCrcSize) {
+        return ::icd_poc::Result<DecodedFrame>::err(::icd_poc::ErrorCode::UnexpectedEof);
+    }
+    ::icd_poc::ByteReader hdr_reader(frame.subspan(0U, kHeaderSize));
+    auto hdr_r = decode_header(hdr_reader);
+    if (hdr_r.is_err()) {
+        return ::icd_poc::Result<DecodedFrame>::err(hdr_r.error());
+    }
+    const FrameHeader& hdr = hdr_r.value();
+    const std::size_t total_len = kHeaderSize + hdr.payload_len + kCrcSize;
+    if (frame.size() < total_len) {
+        return ::icd_poc::Result<DecodedFrame>::err(::icd_poc::ErrorCode::UnexpectedEof);
+    }
+    if (frame.size() > total_len) {
+        return ::icd_poc::Result<DecodedFrame>::err(::icd_poc::ErrorCode::TrailingBytes);
+    }
+
+    ::icd_poc::ByteReader crc_reader(frame.subspan(kHeaderSize + hdr.payload_len, kCrcSize));
+    auto expected_crc_r = crc_reader.read_u16_be();
+    if (expected_crc_r.is_err()) {
+        return ::icd_poc::Result<DecodedFrame>::err(expected_crc_r.error());
+    }
+    const uint16_t actual_crc = ::icd_poc::crc16_ccitt(frame.subspan(0U, kHeaderSize + hdr.payload_len));
+    if (actual_crc != expected_crc_r.value()) {
+        return ::icd_poc::Result<DecodedFrame>::err(::icd_poc::ErrorCode::CrcMismatch);
+    }
+
+    ::icd_poc::ByteReader payload_reader(frame.subspan(kHeaderSize, hdr.payload_len));
+    switch (hdr.msg_id) {
+{% for msg in messages %}
+        case MsgId::{{ msg.name }}: {
+            auto msg_r = decode_payload_{{ msg.name }}(payload_reader);
+            if (msg_r.is_err()) {
+                return ::icd_poc::Result<DecodedFrame>::err(msg_r.error());
+            }
+            return ::icd_poc::Result<DecodedFrame>::ok(DecodedFrame{hdr, msg_r.value()});
+        }
+{% endfor %}
+    }
+    return ::icd_poc::Result<DecodedFrame>::err(::icd_poc::ErrorCode::UnknownMsgId);
+}
+
+}  // namespace {{ spec.protocol.namespace }}

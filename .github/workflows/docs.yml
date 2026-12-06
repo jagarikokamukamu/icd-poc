@@ -1,0 +1,60 @@
+name: Deploy Zensical Docs to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync dependencies
+        run: uv sync
+
+      - name: Run ICD generator tests
+        run: uv run pytest
+
+      - name: Generate ICD Markdown specification
+        run: >-
+          uv run icd-gen generate
+          --icd icd/device_protocol.yaml
+          --cpp-out generated/include/icd/messages.hpp
+          --doc-out docs/generated/icd_spec.md
+          --lua-out generated/wireshark/device_protocol.lua
+
+      - name: Build Zensical documentation site
+        run: uv run zensical build --clean
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
