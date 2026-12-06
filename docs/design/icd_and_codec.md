@@ -27,3 +27,41 @@ C/C++でバイナリプロトコルを実装する際、以下の手法は移植
 - **ワイヤー表現**: 先頭1バイトに `params_count` を出力し、後続には有効な `0 .. params_count - 1` 要素のみをシリアライズします（未使用スロットはワイヤー上に送信されません）。
 - **比較演算**: 自動生成される `operator==` は `params_count` の一致を確認した上で有効範囲 `0 .. params_count - 1` のみを比較します。
 - **フレーム長整合性検証**: デコード完了時に `ByteReader::empty()` を確認し、ヘッダの `payload_len` と `params_count` から定まる実バイト数に過不足があれば `ErrorCode::PayloadLengthMismatch` を返します。
+
+## 4. ワイヤー上のパケットレイアウト例 (`SensorTelemetry`)
+
+以下は、Big-Endian標準フィールド・ABI非依存ビットフィールド（`StatusFlags`）・レガシー互換Little-Endianフィールド（`temperature_cdeg`）が混在する `SensorTelemetry` 電文（全28 Byte = 224 bit）のワイヤーレイアウトです。
+
+```mermaid
+packet-beta
+0-15: "sync (0xAA55, BE)"
+16-23: "version (1)"
+24-31: "msg_id (0x20)"
+32-47: "seq_num (uint16, BE)"
+48-63: "payload_len = 18 (uint16, BE)"
+64-127: "timestamp_us (uint64, BE)"
+128-135: "status_flags (StatusFlags)"
+136-143: "mode (DeviceMode)"
+144-159: "temperature_cdeg (int16, LE)"
+160-191: "position_mm (int32, BE)"
+192-207: "voltage_mv (uint16, BE)"
+208-223: "crc16 (CRC-16-CCITT, BE)"
+```
+
+`status_flags`（1 Byte）内部のビット割り当ては、C言語のビットフィールド構文を使わず以下のビット位置定義からシフト・マスク演算コードへ変換されます。
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 8
+---
+packet-beta
+0: "power_good"
+1: "sensor_ready"
+2: "over_temp_warn"
+3: "comm_degraded"
+4-5: "active_bank"
+6-7: "reserved"
+```
+

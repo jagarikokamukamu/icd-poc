@@ -7,6 +7,7 @@ from jinja2 import Environment, FileSystemLoader
 
 from icd_gen.schema import (
     PRIMITIVE_INFO,
+    BitFieldSpec,
     FieldSpec,
     IcdSpec,
     MessageSpec,
@@ -283,6 +284,8 @@ class BitFieldRenderCtx:
     underlying_type: str
     cpp_underlying: str
     description: str
+    bits_per_row: int
+    packet_diagram: str
     fields: list[BitFieldMemberRenderCtx]
 
 
@@ -290,6 +293,7 @@ class BitFieldRenderCtx:
 class StructRenderCtx:
     name: str
     description: str
+    packet_diagram: str
     fields: list[CppFieldContext]
     doc_fields: list[DocFieldRow]
 
@@ -302,6 +306,7 @@ class MessageRenderCtx:
     direction: str
     description: str
     size_str: str
+    packet_diagram: str
     fields: list[CppFieldContext]
     doc_fields: list[DocFieldRow]
     lua_dissect_body: str
@@ -353,6 +358,94 @@ def _build_doc_fields(spec: IcdSpec, fields: list[FieldSpec]) -> list[DocFieldRo
             )
         )
     return rows
+
+
+def _fmt_bit_block(start_bit: int, width_bits: int, label: str) -> str:
+    if width_bits == 1:
+        return f'{start_bit}: "{label}"'
+    return f'{start_bit}-{start_bit + width_bits - 1}: "{label}"'
+
+
+def _build_bitfield_packet_diagram(bf: BitFieldSpec) -> tuple[int, str]:
+    total_bits = PRIMITIVE_INFO[bf.underlying_type][0] * 8
+    sorted_members = sorted(bf.fields, key=lambda m: m.bit_offset)
+    lines: list[str] = ["packet-beta"]
+    cur = 0
+    for m in sorted_members:
+        if m.bit_offset > cur:
+            lines.append(_fmt_bit_block(cur, m.bit_offset - cur, "unassigned"))
+        lines.append(_fmt_bit_block(m.bit_offset, m.bit_width, m.name))
+        cur = m.bit_offset + m.bit_width
+    if cur < total_bits:
+        lines.append(_fmt_bit_block(cur, total_bits - cur, "unassigned"))
+    return total_bits, "\n".join(lines)
+
+
+def _append_scalar_packet_blocks(
+    spec: IcdSpec,
+    prefix: str,
+    f: FieldSpec,
+    cur_bit: int,
+    lines: list[str],
+) -> int:
+    label_name = f"{prefix}{f.name}"
+    if f.type in spec.struct_map():
+        st = spec.struct_map()[f.type]
+        for sf in st.fields:
+            cur_bit = _append_scalar_packet_blocks(spec, f"{label_name}.", sf, cur_bit, lines)
+        return cur_bit
+
+    sz_bytes = spec._type_max_size(f.type)
+    width_bits = sz_bytes * 8
+    if f.type in PRIMITIVE_INFO and sz_bytes > 1:
+        end_tag = "BE" if f.endian == "big" else "LE"
+        type_desc = f"{f.type}, {end_tag}"
+    else:
+        type_desc = f.type
+    lines.append(_fmt_bit_block(cur_bit, width_bits, f"{label_name} ({type_desc})"))
+    return cur_bit + width_bits
+
+
+def _build_struct_packet_diagram(spec: IcdSpec, st: StructSpec) -> str:
+    lines: list[str] = ["packet-beta"]
+    cur_bit = 0
+    for f in st.fields:
+        cur_bit = _append_scalar_packet_blocks(spec, "", f, cur_bit, lines)
+    return "\n".join(lines)
+
+
+def _build_message_packet_diagram(spec: IcdSpec, msg: MessageSpec) -> str:
+    min_sz, max_sz = spec.message_min_max_size(msg)
+    len_label = f"{min_sz}" if min_sz == max_sz else f"{min_sz}..{max_sz}"
+    lines: list[str] = [
+        "packet-beta",
+        f'0-15: "sync (0x{spec.protocol.sync_word:04X}, BE)"',
+        f'16-23: "version ({spec.protocol.version})"',
+        f'24-31: "msg_id (0x{msg.msg_id:02X})"',
+        '32-47: "seq_num (uint16, BE)"',
+        f'48-63: "payload_len = {len_label} (uint16, BE)"',
+    ]
+    cur_bit = 64
+    for f in msg.fields:
+        if f.type == "array":
+            assert f.element_type is not None
+            assert f.max_length is not None
+            lines.append(_fmt_bit_block(cur_bit, 8, f"{f.name}_count (uint8: 0..{f.max_length})"))
+            cur_bit += 8
+            elem_max_bytes = spec._type_max_size(f.element_type) * f.max_length
+            lines.append(
+                _fmt_bit_block(
+                    cur_bit,
+                    32,
+                    f"{f.name}[0..count-1] ({f.element_type}, 0..{elem_max_bytes}B variable)",
+                )
+            )
+            cur_bit += 32
+        else:
+            cur_bit = _append_scalar_packet_blocks(spec, "", f, cur_bit, lines)
+
+    lines.append(_fmt_bit_block(cur_bit, 16, "crc16 (CRC-16-CCITT, BE)"))
+    return "\n".join(lines)
 
 
 def _build_lua_context(spec: IcdSpec) -> tuple[list[LuaProtoFieldDef], dict[str, str]]:
@@ -493,31 +586,36 @@ def generate_all(
         for e in spec.enums
     ]
 
-    bitfields_ctx = [
-        BitFieldRenderCtx(
-            name=b.name,
-            underlying_type=b.underlying_type,
-            cpp_underlying=PRIMITIVE_INFO[b.underlying_type][3],
-            description=b.description,
-            fields=[
-                BitFieldMemberRenderCtx(
-                    name=m.name,
-                    bit_offset=m.bit_offset,
-                    bit_width=m.bit_width,
-                    description=m.description,
-                    max_val=(1 << m.bit_width) - 1,
-                    mask_hex=f"0x{(1 << m.bit_width) - 1:X}U",
-                )
-                for m in b.fields
-            ],
+    bitfields_ctx = []
+    for b in spec.bitfields:
+        bits_per_row, bf_diagram = _build_bitfield_packet_diagram(b)
+        bitfields_ctx.append(
+            BitFieldRenderCtx(
+                name=b.name,
+                underlying_type=b.underlying_type,
+                cpp_underlying=PRIMITIVE_INFO[b.underlying_type][3],
+                description=b.description,
+                bits_per_row=bits_per_row,
+                packet_diagram=bf_diagram,
+                fields=[
+                    BitFieldMemberRenderCtx(
+                        name=m.name,
+                        bit_offset=m.bit_offset,
+                        bit_width=m.bit_width,
+                        description=m.description,
+                        max_val=(1 << m.bit_width) - 1,
+                        mask_hex=f"0x{(1 << m.bit_width) - 1:X}U",
+                    )
+                    for m in b.fields
+                ],
+            )
         )
-        for b in spec.bitfields
-    ]
 
     structs_ctx = [
         StructRenderCtx(
             name=st.name,
             description=st.description,
+            packet_diagram=_build_struct_packet_diagram(spec, st),
             fields=[CppFieldContext(spec, f) for f in st.fields],
             doc_fields=_build_doc_fields(spec, st.fields),
         )
@@ -538,6 +636,7 @@ def generate_all(
                 direction=msg.direction,
                 description=msg.description,
                 size_str=size_str,
+                packet_diagram=_build_message_packet_diagram(spec, msg),
                 fields=[CppFieldContext(spec, f) for f in msg.fields],
                 doc_fields=_build_doc_fields(spec, msg.fields),
                 lua_dissect_body=lua_msg_bodies[msg.name],

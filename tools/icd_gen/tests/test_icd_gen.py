@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -158,3 +159,42 @@ def test_cli_verify_hex() -> None:
         ]
     )
     assert rc == 0
+
+
+def _assert_valid_packet_beta_blocks(markdown_text: str, min_expected_blocks: int) -> None:
+    mermaid_blocks = re.findall(r"```mermaid\n(.*?)```", markdown_text, flags=re.DOTALL)
+    packet_blocks = [b for b in mermaid_blocks if "packet-beta" in b]
+    assert len(packet_blocks) >= min_expected_blocks
+
+    line_re = re.compile(r'^(\d+)(?:-(\d+))?:\s*"([^"]+)"$')
+    for block in packet_blocks:
+        lines = [ln.strip() for ln in block.strip().splitlines() if ln.strip()]
+        # Skip optional YAML frontmatter (--- ... ---)
+        if lines[0] == "---":
+            end_fm = lines.index("---", 1)
+            lines = lines[end_fm + 1 :]
+        assert lines[0] == "packet-beta"
+
+        expected_bit = 0
+        for row in lines[1:]:
+            m = line_re.match(row)
+            assert m is not None, f"Invalid packet-beta line syntax: {row}"
+            start_b = int(m.group(1))
+            end_b = int(m.group(2)) if m.group(2) is not None else start_b
+            assert start_b == expected_bit, f"Bit gap/overlap at '{row}': expected {expected_bit}"
+            assert end_b >= start_b
+            expected_bit = end_b + 1
+
+
+def test_generated_and_doc_packet_beta_bit_continuity(tmp_path: Path) -> None:
+    spec = load_icd(ICD_PATH)
+    cpp_out = tmp_path / "messages.hpp"
+    doc_out = tmp_path / "icd_spec.md"
+    lua_out = tmp_path / "device_protocol.lua"
+    generate_all(spec, cpp_out, doc_out, lua_out)
+
+    # 1 common frame + 1 bitfield + 1 struct + 5 messages = 8 packet-beta diagrams
+    _assert_valid_packet_beta_blocks(doc_out.read_text(encoding="utf-8"), min_expected_blocks=8)
+
+    design_doc = REPO_ROOT / "docs" / "design" / "icd_and_codec.md"
+    _assert_valid_packet_beta_blocks(design_doc.read_text(encoding="utf-8"), min_expected_blocks=2)
