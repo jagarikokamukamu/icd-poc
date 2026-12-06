@@ -12,6 +12,41 @@
 #include "icd_poc/core/error.hpp"
 #include "icd_poc/core/result.hpp"
 
+{% macro render_bitfield_struct(bf, indent="") %}
+{{ indent }}struct {{ bf.name }} {
+{{ indent }}    {{ bf.cpp_underlying }} raw = 0U;
+
+{% for f in bf.fields %}
+{% if f.bit_width == 1 %}
+{{ indent }}    [[nodiscard]] constexpr bool {{ f.name }}() const noexcept {
+{{ indent }}        return ((raw >> {{ f.bit_offset }}U) & 0x1U) != 0U;
+{{ indent }}    }
+{{ indent }}    constexpr void set_{{ f.name }}(bool v) noexcept {
+{{ indent }}        const {{ bf.cpp_underlying }} mask = static_cast<{{ bf.cpp_underlying }}>(1U << {{ f.bit_offset }}U);
+{{ indent }}        if (v) {
+{{ indent }}            raw = static_cast<{{ bf.cpp_underlying }}>(raw | mask);
+{{ indent }}        } else {
+{{ indent }}            raw = static_cast<{{ bf.cpp_underlying }}>(raw & static_cast<{{ bf.cpp_underlying }}>(~mask));
+{{ indent }}        }
+{{ indent }}    }
+{% else %}
+{{ indent }}    [[nodiscard]] constexpr {{ bf.cpp_underlying }} {{ f.name }}() const noexcept {
+{{ indent }}        return static_cast<{{ bf.cpp_underlying }}>((raw >> {{ f.bit_offset }}U) & {{ f.mask_hex }});
+{{ indent }}    }
+{{ indent }}    constexpr ::icd_poc::Result<void> set_{{ f.name }}({{ bf.cpp_underlying }} v) noexcept {
+{{ indent }}        if (v > {{ f.max_val }}U) {
+{{ indent }}            return ::icd_poc::Result<void>::err(::icd_poc::ErrorCode::ValueOutOfRange);
+{{ indent }}        }
+{{ indent }}        const {{ bf.cpp_underlying }} clear_mask = static_cast<{{ bf.cpp_underlying }}>(
+{{ indent }}            ~static_cast<{{ bf.cpp_underlying }}>({{ f.mask_hex }} << {{ f.bit_offset }}U));
+{{ indent }}        raw = static_cast<{{ bf.cpp_underlying }}>((raw & clear_mask) | static_cast<{{ bf.cpp_underlying }}>(v << {{ f.bit_offset }}U));
+{{ indent }}        return ::icd_poc::Result<void>::ok();
+{{ indent }}    }
+{% endif %}
+{% endfor %}
+{{ indent }}    constexpr bool operator==(const {{ bf.name }}&) const noexcept = default;
+{{ indent }}};
+{% endmacro %}
 namespace {{ spec.protocol.namespace }} {
 
 inline constexpr uint16_t kSyncWord = {{ "0x%04XU" | format(spec.protocol.sync_word) }};
@@ -137,50 +172,24 @@ enum class {{ en.name }} : {{ en.cpp_underlying }} {
 }
 
 {% endfor %}
+{% if bitfields %}
 // ============================================================================
-// ABI-Independent Bitfields
+// Shared Top-Level ABI-Independent Bitfields
 // ============================================================================
 {% for bf in bitfields %}
-struct {{ bf.name }} {
-    {{ bf.cpp_underlying }} raw = 0U;
+{{ render_bitfield_struct(bf, "") }}
 
-{% for f in bf.fields %}
-{% if f.bit_width == 1 %}
-    [[nodiscard]] constexpr bool {{ f.name }}() const noexcept {
-        return ((raw >> {{ f.bit_offset }}U) & 0x1U) != 0U;
-    }
-    constexpr void set_{{ f.name }}(bool v) noexcept {
-        const {{ bf.cpp_underlying }} mask = static_cast<{{ bf.cpp_underlying }}>(1U << {{ f.bit_offset }}U);
-        if (v) {
-            raw = static_cast<{{ bf.cpp_underlying }}>(raw | mask);
-        } else {
-            raw = static_cast<{{ bf.cpp_underlying }}>(raw & static_cast<{{ bf.cpp_underlying }}>(~mask));
-        }
-    }
-{% else %}
-    [[nodiscard]] constexpr {{ bf.cpp_underlying }} {{ f.name }}() const noexcept {
-        return static_cast<{{ bf.cpp_underlying }}>((raw >> {{ f.bit_offset }}U) & {{ f.mask_hex }});
-    }
-    constexpr ::icd_poc::Result<void> set_{{ f.name }}({{ bf.cpp_underlying }} v) noexcept {
-        if (v > {{ f.max_val }}U) {
-            return ::icd_poc::Result<void>::err(::icd_poc::ErrorCode::ValueOutOfRange);
-        }
-        const {{ bf.cpp_underlying }} clear_mask = static_cast<{{ bf.cpp_underlying }}>(
-            ~static_cast<{{ bf.cpp_underlying }}>({{ f.mask_hex }} << {{ f.bit_offset }}U));
-        raw = static_cast<{{ bf.cpp_underlying }}>((raw & clear_mask) | static_cast<{{ bf.cpp_underlying }}>(v << {{ f.bit_offset }}U));
-        return ::icd_poc::Result<void>::ok();
-    }
+{% endfor %}
 {% endif %}
-{% endfor %}
-    constexpr bool operator==(const {{ bf.name }}&) const noexcept = default;
-};
-
-{% endfor %}
 // ============================================================================
 // Composite Structs
 // ============================================================================
 {% for st in structs %}
 struct {{ st.name }} {
+{% for ibf in st.inline_bitfields %}
+{{ render_bitfield_struct(ibf, "    ") }}
+
+{% endfor %}
 {% for f in st.fields %}
     {{ f.cpp_type }} {{ f.name }} = {{ f.default_expr }};
 {% endfor %}
@@ -213,6 +222,11 @@ constexpr ::icd_poc::Result<{{ st.name }}> decode_{{ st.name }}(
 {% for msg in messages %}
 struct {{ msg.name }} {
     static constexpr MsgId kMsgId = MsgId::{{ msg.name }};
+{% for ibf in msg.inline_bitfields %}
+
+{{ render_bitfield_struct(ibf, "    ") }}
+{% endfor %}
+
 {% for f in msg.fields %}
 {% if f.is_array %}
     static constexpr std::size_t kMax_{{ f.name }} = {{ f.max_length }}U;

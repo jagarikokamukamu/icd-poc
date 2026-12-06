@@ -135,19 +135,20 @@ class ReferenceCodec:
                 raise ValueError(f"Invalid enum value {val} for {f.type}")
             return struct.pack(STRUCT_FMT[(en.underlying_type, f.endian)], raw_v)
 
-        if f.type in self._bitfields:
-            bf = self._bitfields[f.type]
+        bf_resolved = self.spec.resolve_bitfield(f)
+        if bf_resolved is not None:
+            _, underlying_type, bit_members, _, _ = bf_resolved
             raw = 0
             if isinstance(val, int):
                 raw = val
             else:
-                for m in bf.fields:
+                for m in bit_members:
                     mv = int(val.get(m.name, 0))
                     max_m = (1 << m.bit_width) - 1
                     if not (0 <= mv <= max_m):
                         raise ValueError(f"Bitfield member {m.name} out of range")
                     raw |= mv << m.bit_offset
-            return struct.pack(STRUCT_FMT[(bf.underlying_type, f.endian)], raw)
+            return struct.pack(STRUCT_FMT[(underlying_type, f.endian)], raw)
 
         if f.type in self._structs:
             st = self._structs[f.type]
@@ -199,15 +200,16 @@ class ReferenceCodec:
                 raise ValueError(f"Invalid enum raw value {raw_v} for {f.type}")
             return val_to_name[raw_v], offset
 
-        if f.type in self._bitfields:
-            bf = self._bitfields[f.type]
-            sz = PRIMITIVE_INFO[bf.underlying_type][0]
+        bf_resolved = self.spec.resolve_bitfield(f)
+        if bf_resolved is not None:
+            _, underlying_type, bit_members, _, _ = bf_resolved
+            sz = PRIMITIVE_INFO[underlying_type][0]
             if offset + sz > len(buf):
                 raise ValueError("Unexpected EOF")
-            raw_v = struct.unpack_from(STRUCT_FMT[(bf.underlying_type, f.endian)], buf, offset)[0]
+            raw_v = struct.unpack_from(STRUCT_FMT[(underlying_type, f.endian)], buf, offset)[0]
             offset += sz
             members: dict[str, Any] = {}
-            for m in bf.fields:
+            for m in bit_members:
                 mask = (1 << m.bit_width) - 1
                 extracted = (raw_v >> m.bit_offset) & mask
                 members[m.name] = bool(extracted) if m.bit_width == 1 else extracted

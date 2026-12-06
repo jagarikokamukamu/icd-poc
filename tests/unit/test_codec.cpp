@@ -93,12 +93,15 @@ TEST(CodecTest, AllMessagesRoundtrip) {
 TEST(CodecTest, LittleEndianAndBitfieldsExactWireLayout) {
     SensorTelemetry tel{};
     tel.timestamp_us = 0x0102030405060708ULL;
-    tel.status_flags.set_power_good(true);
-    tel.status_flags.set_sensor_ready(false);
-    tel.status_flags.set_over_temp_warn(true);
-    tel.status_flags.set_comm_degraded(false);
-    ASSERT_TRUE(tel.status_flags.set_active_bank(3U).is_ok());
-    EXPECT_EQ(tel.status_flags.set_active_bank(4U).error(), ErrorCode::ValueOutOfRange);
+    // Verify inline bitfield generates type-safe nested struct SensorTelemetry::StatusFlags
+    SensorTelemetry::StatusFlags flags{};
+    flags.set_power_good(true);
+    flags.set_sensor_ready(false);
+    flags.set_over_temp_warn(true);
+    flags.set_comm_degraded(false);
+    ASSERT_TRUE(flags.set_active_bank(3U).is_ok());
+    EXPECT_EQ(flags.set_active_bank(4U).error(), ErrorCode::ValueOutOfRange);
+    tel.status_flags = flags;
 
     tel.mode = DeviceMode::Running;
     tel.temperature_cdeg = -5500;  // 0xEA84 -> LE wire bytes: 0x84, 0xEA

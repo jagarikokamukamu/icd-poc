@@ -9,6 +9,9 @@ protocol:
   default_udp_port: 19001
   crc: CRC16_CCITT
 
+# 複数電文で共有するビットフィールドがある場合はトップレベル bitfields: に定義可能（ハイブリッド構成）。
+# 単一電文固有のビットフィールドは各 message のフィールド内に type: bitfield としてインライン定義する。
+
 enums:
   - name: DeviceMode
     underlying_type: uint8
@@ -27,18 +30,6 @@ enums:
       - { name: InvalidState, value: 1, description: "現在モードでは許可されない遷移または操作" }
       - { name: OutOfRange, value: 2, description: "パラメータまたは要求値が許容範囲外" }
       - { name: Rejected, value: 3, description: "セーフティキー不一致等の理由による拒否" }
-
-bitfields:
-  - name: StatusFlags
-    underlying_type: uint8
-    description: "機器状態・警告を示す8bitフラグ群（ABI非依存シフト/マスク定義）"
-    fields:
-      - { name: power_good, bit_offset: 0, bit_width: 1, description: "電源電圧正常 (0:異常, 1:正常)" }
-      - { name: sensor_ready, bit_offset: 1, bit_width: 1, description: "センサー初期化完了 (0:未完了, 1:完了)" }
-      - { name: over_temp_warn, bit_offset: 2, bit_width: 1, description: "高温警告 (0:正常, 1:警告)" }
-      - { name: comm_degraded, bit_offset: 3, bit_width: 1, description: "通信エラー蓄積警告 (0:正常, 1:警告)" }
-      - { name: active_bank, bit_offset: 4, bit_width: 2, description: "選択中パラメータバンク番号 (0〜3)" }
-      - { name: reserved, bit_offset: 6, bit_width: 2, description: "予約領域 (0固定)" }
 
 structs:
   - name: ParamEntry
@@ -135,8 +126,16 @@ messages:
         endian: big
         description: "機器側モノトニックタイムスタンプ [us]"
       - name: status_flags
-        type: StatusFlags
-        description: "機器状態ビットフィールド"
+        type: bitfield
+        underlying_type: uint8
+        description: "機器状態・警告を示す8bitフラグ群（ABI非依存シフト/マスク定義）"
+        bits:
+          - { name: power_good, bit_offset: 0, bit_width: 1, description: "電源電圧正常 (0:異常, 1:正常)" }
+          - { name: sensor_ready, bit_offset: 1, bit_width: 1, description: "センサー初期化完了 (0:未完了, 1:完了)" }
+          - { name: over_temp_warn, bit_offset: 2, bit_width: 1, description: "高温警告 (0:正常, 1:警告)" }
+          - { name: comm_degraded, bit_offset: 3, bit_width: 1, description: "通信エラー蓄積警告 (0:正常, 1:警告)" }
+          - { name: active_bank, bit_offset: 4, bit_width: 2, description: "選択中パラメータバンク番号 (0〜3)" }
+          - { name: reserved, bit_offset: 6, bit_width: 2, description: "予約領域 (0固定)" }
       - name: mode
         type: DeviceMode
         description: "現在の機器動作モード"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -7,7 +8,8 @@ from jinja2 import Environment, FileSystemLoader
 
 from icd_gen.schema import (
     PRIMITIVE_INFO,
-    BitFieldSpec,
+    BitFieldMemberSpec,
+    BitfieldUnderlyingType,
     FieldSpec,
     IcdSpec,
     MessageSpec,
@@ -53,194 +55,33 @@ def _cpp_literal(val: int, prim_type: str) -> str:
     if prim_type == "uint32":
         return f"{val}U"
     if prim_type == "int32":
-        return f"(-2147483647 - 1)" if val == -(1 << 31) else f"{val}"
+        return "(-2147483647 - 1)" if val == -(1 << 31) else f"{val}"
     return f"static_cast<{PRIMITIVE_INFO[prim_type][3]}>({val})"
 
 
-class CppFieldContext:
-    def __init__(self, spec: IcdSpec, field: FieldSpec) -> None:
-        self.spec = spec
-        self.field = field
-        self.name = field.name
-        self.is_array = field.type == "array"
-        self.max_length = field.max_length or 0
+@dataclass
+class BitFieldMemberRenderCtx:
+    name: str
+    bit_offset: int
+    bit_width: int
+    bit_range_str: str
+    mask_hex: str
+    mask_doc_hex: str
+    max_val: int
+    description: str
 
-        if self.is_array:
-            assert field.element_type is not None
-            self.elem_cpp_type = self._cpp_type_for(field.element_type)
-            self.cpp_type = ""
-            self.default_expr = ""
-        else:
-            self.elem_cpp_type = ""
-            self.cpp_type = self._cpp_type_for(field.type)
-            self.default_expr = self._default_expr_for(field)
 
-    def _cpp_type_for(self, type_name: str) -> str:
-        if type_name in PRIMITIVE_INFO:
-            return PRIMITIVE_INFO[type_name][3]
-        return type_name
-
-    def _default_expr_for(self, f: FieldSpec) -> str:
-        if f.type in PRIMITIVE_INFO:
-            default_v = 0
-            if f.min is not None and default_v < f.min:
-                default_v = f.min
-            if f.max is not None and default_v > f.max:
-                default_v = f.max
-            return _cpp_literal(default_v, f.type)
-        enums = self.spec.enum_map()
-        if f.type in enums:
-            first_member = enums[f.type].values[0].name
-            return f"{f.type}::{first_member}"
-        return "{}"
-
-    def _scalar_encode_lines(
-        self, type_name: str, endian: str, min_v: int | None, max_v: int | None, expr: str
-    ) -> str:
-        lines: list[str] = []
-        if type_name in PRIMITIVE_INFO:
-            _, t_min, t_max, _ = PRIMITIVE_INFO[type_name]
-            if min_v is not None and min_v > t_min:
-                lines.append(
-                    f"    if ({expr} < {_cpp_literal(min_v, type_name)}) {{\n"
-                    f"        return ::icd_poc::Result<void>::err(::icd_poc::ErrorCode::ValueOutOfRange);\n"
-                    f"    }}"
-                )
-            if max_v is not None and max_v < t_max:
-                lines.append(
-                    f"    if ({expr} > {_cpp_literal(max_v, type_name)}) {{\n"
-                    f"        return ::icd_poc::Result<void>::err(::icd_poc::ErrorCode::ValueOutOfRange);\n"
-                    f"    }}"
-                )
-            w_fn, _ = READER_WRITER_FN[(type_name, endian)]
-            lines.append(
-                f"    if (auto r = writer.{w_fn}({expr}); r.is_err()) {{\n"
-                f"        return r;\n"
-                f"    }}"
-            )
-        elif type_name in self.spec.enum_map():
-            en = self.spec.enum_map()[type_name]
-            u_cpp = PRIMITIVE_INFO[en.underlying_type][3]
-            w_fn, _ = READER_WRITER_FN[(en.underlying_type, endian)]
-            lines.append(
-                f"    if (!is_valid_{type_name}(static_cast<{u_cpp}>({expr}))) {{\n"
-                f"        return ::icd_poc::Result<void>::err(::icd_poc::ErrorCode::InvalidEnumValue);\n"
-                f"    }}\n"
-                f"    if (auto r = writer.{w_fn}(static_cast<{u_cpp}>({expr})); r.is_err()) {{\n"
-                f"        return r;\n"
-                f"    }}"
-            )
-        elif type_name in self.spec.bitfield_map():
-            bf = self.spec.bitfield_map()[type_name]
-            w_fn, _ = READER_WRITER_FN[(bf.underlying_type, endian)]
-            lines.append(
-                f"    if (auto r = writer.{w_fn}(({expr}).raw); r.is_err()) {{\n"
-                f"        return r;\n"
-                f"    }}"
-            )
-        elif type_name in self.spec.struct_map():
-            lines.append(
-                f"    if (auto r = encode_{type_name}({expr}, writer); r.is_err()) {{\n"
-                f"        return r;\n"
-                f"    }}"
-            )
-        return "\n".join(lines)
-
-    def _scalar_decode_lines(
-        self,
-        type_name: str,
-        endian: str,
-        min_v: int | None,
-        max_v: int | None,
-        lhs: str,
-        ret_type: str,
-    ) -> str:
-        if type_name in PRIMITIVE_INFO:
-            _, t_min, t_max, _ = PRIMITIVE_INFO[type_name]
-            _, r_fn = READER_WRITER_FN[(type_name, endian)]
-            checks = ""
-            if min_v is not None and min_v > t_min:
-                checks += (
-                    f"        if (r.value() < {_cpp_literal(min_v, type_name)}) {{\n"
-                    f"            return ::icd_poc::Result<{ret_type}>::err(::icd_poc::ErrorCode::ValueOutOfRange);\n"
-                    f"        }}\n"
-                )
-            if max_v is not None and max_v < t_max:
-                checks += (
-                    f"        if (r.value() > {_cpp_literal(max_v, type_name)}) {{\n"
-                    f"            return ::icd_poc::Result<{ret_type}>::err(::icd_poc::ErrorCode::ValueOutOfRange);\n"
-                    f"        }}\n"
-                )
-            return (
-                f"    {{\n"
-                f"        auto r = reader.{r_fn}();\n"
-                f"        if (r.is_err()) {{\n"
-                f"            return ::icd_poc::Result<{ret_type}>::err(r.error());\n"
-                f"        }}\n"
-                f"{checks}"
-                f"        {lhs} = r.value();\n"
-                f"    }}"
-            )
-        if type_name in self.spec.enum_map():
-            en = self.spec.enum_map()[type_name]
-            _, r_fn = READER_WRITER_FN[(en.underlying_type, endian)]
-            return (
-                f"    {{\n"
-                f"        auto r = reader.{r_fn}();\n"
-                f"        if (r.is_err()) {{\n"
-                f"            return ::icd_poc::Result<{ret_type}>::err(r.error());\n"
-                f"        }}\n"
-                f"        if (!is_valid_{type_name}(r.value())) {{\n"
-                f"            return ::icd_poc::Result<{ret_type}>::err(::icd_poc::ErrorCode::InvalidEnumValue);\n"
-                f"        }}\n"
-                f"        {lhs} = static_cast<{type_name}>(r.value());\n"
-                f"    }}"
-            )
-        if type_name in self.spec.bitfield_map():
-            bf = self.spec.bitfield_map()[type_name]
-            _, r_fn = READER_WRITER_FN[(bf.underlying_type, endian)]
-            return (
-                f"    {{\n"
-                f"        auto r = reader.{r_fn}();\n"
-                f"        if (r.is_err()) {{\n"
-                f"            return ::icd_poc::Result<{ret_type}>::err(r.error());\n"
-                f"        }}\n"
-                f"        {lhs}.raw = r.value();\n"
-                f"    }}"
-            )
-        if type_name in self.spec.struct_map():
-            return (
-                f"    {{\n"
-                f"        auto r = decode_{type_name}(reader);\n"
-                f"        if (r.is_err()) {{\n"
-                f"            return ::icd_poc::Result<{ret_type}>::err(r.error());\n"
-                f"        }}\n"
-                f"        {lhs} = r.value();\n"
-                f"    }}"
-            )
-        raise ValueError(f"Unsupported type {type_name}")
-
-    def encode_stmt(self, expr: str) -> str:
-        return self._scalar_encode_lines(
-            self.field.type, self.field.endian, self.field.min, self.field.max, expr
-        )
-
-    def decode_stmt(self, lhs: str, ret_type: str) -> str:
-        return self._scalar_decode_lines(
-            self.field.type, self.field.endian, self.field.min, self.field.max, lhs, ret_type
-        )
-
-    def elem_encode_stmt(self, expr: str) -> str:
-        assert self.field.element_type is not None
-        return self._scalar_encode_lines(
-            self.field.element_type, self.field.endian, None, None, expr
-        )
-
-    def elem_decode_stmt(self, lhs: str, ret_type: str) -> str:
-        assert self.field.element_type is not None
-        return self._scalar_decode_lines(
-            self.field.element_type, self.field.endian, None, None, lhs, ret_type
-        )
+@dataclass
+class BitFieldRenderCtx:
+    name: str
+    field_name: str
+    qualified_cpp_name: str
+    underlying_type: str
+    cpp_underlying: str
+    description: str
+    is_inline: bool
+    register_svg: str
+    fields: list[BitFieldMemberRenderCtx]
 
 
 @dataclass
@@ -269,31 +110,11 @@ class EnumRenderCtx:
 
 
 @dataclass
-class BitFieldMemberRenderCtx:
-    name: str
-    bit_offset: int
-    bit_width: int
-    description: str
-    max_val: int
-    mask_hex: str
-
-
-@dataclass
-class BitFieldRenderCtx:
-    name: str
-    underlying_type: str
-    cpp_underlying: str
-    description: str
-    bits_per_row: int
-    packet_diagram: str
-    fields: list[BitFieldMemberRenderCtx]
-
-
-@dataclass
 class StructRenderCtx:
     name: str
     description: str
     packet_diagram: str
+    inline_bitfields: list[BitFieldRenderCtx]
     fields: list[CppFieldContext]
     doc_fields: list[DocFieldRow]
 
@@ -306,13 +127,390 @@ class MessageRenderCtx:
     direction: str
     description: str
     size_str: str
+    frame_size_str: str
     packet_diagram: str
+    inline_bitfields: list[BitFieldRenderCtx]
+    expanded_bitfields: list[BitFieldRenderCtx]
     fields: list[CppFieldContext]
     doc_fields: list[DocFieldRow]
     lua_dissect_body: str
 
 
-def _build_doc_fields(spec: IcdSpec, fields: list[FieldSpec]) -> list[DocFieldRow]:
+class CppFieldContext:
+    def __init__(self, spec: IcdSpec, field: FieldSpec) -> None:
+        self.spec = spec
+        self.field = field
+        self.name = field.name
+        self.is_array = field.type == "array"
+        self.max_length = field.max_length or 0
+
+        if self.is_array:
+            assert field.element_type is not None
+            self.elem_cpp_type = self._cpp_type_for(field.element_type)
+            self.cpp_type = ""
+            self.default_expr = ""
+        elif field.type == "bitfield":
+            self.elem_cpp_type = ""
+            self.cpp_type = field.inline_type_name()
+            self.default_expr = "{}"
+        else:
+            self.elem_cpp_type = ""
+            self.cpp_type = self._cpp_type_for(field.type)
+            self.default_expr = self._default_expr_for(field)
+
+    def _cpp_type_for(self, type_name: str) -> str:
+        if type_name in PRIMITIVE_INFO:
+            return PRIMITIVE_INFO[type_name][3]
+        return type_name
+
+    def _default_expr_for(self, f: FieldSpec) -> str:
+        if f.type in PRIMITIVE_INFO:
+            default_v = 0
+            if f.min is not None and default_v < f.min:
+                default_v = f.min
+            if f.max is not None and default_v > f.max:
+                default_v = f.max
+            return _cpp_literal(default_v, f.type)
+        enums = self.spec.enum_map()
+        if f.type in enums:
+            first_member = enums[f.type].values[0].name
+            return f"{f.type}::{first_member}"
+        return "{}"
+
+    def _scalar_encode_lines(
+        self,
+        field_obj: FieldSpec,
+        expr: str,
+    ) -> str:
+        type_name = field_obj.type
+        endian = field_obj.endian
+        min_v = field_obj.min
+        max_v = field_obj.max
+        lines: list[str] = []
+
+        if type_name in PRIMITIVE_INFO:
+            _, t_min, t_max, _ = PRIMITIVE_INFO[type_name]
+            if min_v is not None and min_v > t_min:
+                lines.append(
+                    f"    if ({expr} < {_cpp_literal(min_v, type_name)}) {{\n"
+                    f"        return ::icd_poc::Result<void>::err(::icd_poc::ErrorCode::ValueOutOfRange);\n"
+                    f"    }}"
+                )
+            if max_v is not None and max_v < t_max:
+                lines.append(
+                    f"    if ({expr} > {_cpp_literal(max_v, type_name)}) {{\n"
+                    f"        return ::icd_poc::Result<void>::err(::icd_poc::ErrorCode::ValueOutOfRange);\n"
+                    f"    }}"
+                )
+            w_fn, _ = READER_WRITER_FN[(type_name, endian)]
+            lines.append(
+                f"    if (auto r = writer.{w_fn}({expr}); r.is_err()) {{\n"
+                f"        return r;\n"
+                f"    }}"
+            )
+            return "\n".join(lines)
+
+        if type_name in self.spec.enum_map():
+            en = self.spec.enum_map()[type_name]
+            u_cpp = PRIMITIVE_INFO[en.underlying_type][3]
+            w_fn, _ = READER_WRITER_FN[(en.underlying_type, endian)]
+            lines.append(
+                f"    if (!is_valid_{type_name}(static_cast<{u_cpp}>({expr}))) {{\n"
+                f"        return ::icd_poc::Result<void>::err(::icd_poc::ErrorCode::InvalidEnumValue);\n"
+                f"    }}\n"
+                f"    if (auto r = writer.{w_fn}(static_cast<{u_cpp}>({expr})); r.is_err()) {{\n"
+                f"        return r;\n"
+                f"    }}"
+            )
+            return "\n".join(lines)
+
+        bf_resolved = self.spec.resolve_bitfield(field_obj)
+        if bf_resolved is not None:
+            _, underlying_type, _, _, _ = bf_resolved
+            w_fn, _ = READER_WRITER_FN[(underlying_type, endian)]
+            lines.append(
+                f"    if (auto r = writer.{w_fn}(({expr}).raw); r.is_err()) {{\n"
+                f"        return r;\n"
+                f"    }}"
+            )
+            return "\n".join(lines)
+
+        if type_name in self.spec.struct_map():
+            lines.append(
+                f"    if (auto r = encode_{type_name}({expr}, writer); r.is_err()) {{\n"
+                f"        return r;\n"
+                f"    }}"
+            )
+            return "\n".join(lines)
+
+        raise ValueError(f"Unsupported type {type_name}")
+
+    def _scalar_decode_lines(
+        self,
+        field_obj: FieldSpec,
+        lhs: str,
+        ret_type: str,
+    ) -> str:
+        type_name = field_obj.type
+        endian = field_obj.endian
+        min_v = field_obj.min
+        max_v = field_obj.max
+
+        if type_name in PRIMITIVE_INFO:
+            _, t_min, t_max, _ = PRIMITIVE_INFO[type_name]
+            _, r_fn = READER_WRITER_FN[(type_name, endian)]
+            checks = ""
+            if min_v is not None and min_v > t_min:
+                checks += (
+                    f"        if (r.value() < {_cpp_literal(min_v, type_name)}) {{\n"
+                    f"            return ::icd_poc::Result<{ret_type}>::err(::icd_poc::ErrorCode::ValueOutOfRange);\n"
+                    f"        }}\n"
+                )
+            if max_v is not None and max_v < t_max:
+                checks += (
+                    f"        if (r.value() > {_cpp_literal(max_v, type_name)}) {{\n"
+                    f"            return ::icd_poc::Result<{ret_type}>::err(::icd_poc::ErrorCode::ValueOutOfRange);\n"
+                    f"        }}\n"
+                )
+            return (
+                f"    {{\n"
+                f"        auto r = reader.{r_fn}();\n"
+                f"        if (r.is_err()) {{\n"
+                f"            return ::icd_poc::Result<{ret_type}>::err(r.error());\n"
+                f"        }}\n"
+                f"{checks}"
+                f"        {lhs} = r.value();\n"
+                f"    }}"
+            )
+
+        if type_name in self.spec.enum_map():
+            en = self.spec.enum_map()[type_name]
+            _, r_fn = READER_WRITER_FN[(en.underlying_type, endian)]
+            return (
+                f"    {{\n"
+                f"        auto r = reader.{r_fn}();\n"
+                f"        if (r.is_err()) {{\n"
+                f"            return ::icd_poc::Result<{ret_type}>::err(r.error());\n"
+                f"        }}\n"
+                f"        if (!is_valid_{type_name}(r.value())) {{\n"
+                f"            return ::icd_poc::Result<{ret_type}>::err(::icd_poc::ErrorCode::InvalidEnumValue);\n"
+                f"        }}\n"
+                f"        {lhs} = static_cast<{type_name}>(r.value());\n"
+                f"    }}"
+            )
+
+        bf_resolved = self.spec.resolve_bitfield(field_obj)
+        if bf_resolved is not None:
+            _, underlying_type, _, _, _ = bf_resolved
+            _, r_fn = READER_WRITER_FN[(underlying_type, endian)]
+            return (
+                f"    {{\n"
+                f"        auto r = reader.{r_fn}();\n"
+                f"        if (r.is_err()) {{\n"
+                f"            return ::icd_poc::Result<{ret_type}>::err(r.error());\n"
+                f"        }}\n"
+                f"        {lhs}.raw = r.value();\n"
+                f"    }}"
+            )
+
+        if type_name in self.spec.struct_map():
+            return (
+                f"    {{\n"
+                f"        auto r = decode_{type_name}(reader);\n"
+                f"        if (r.is_err()) {{\n"
+                f"            return ::icd_poc::Result<{ret_type}>::err(r.error());\n"
+                f"        }}\n"
+                f"        {lhs} = r.value();\n"
+                f"    }}"
+            )
+
+        raise ValueError(f"Unsupported type {type_name}")
+
+    def encode_stmt(self, expr: str) -> str:
+        return self._scalar_encode_lines(self.field, expr)
+
+    def decode_stmt(self, lhs: str, ret_type: str) -> str:
+        return self._scalar_decode_lines(self.field, lhs, ret_type)
+
+    def elem_encode_stmt(self, expr: str) -> str:
+        assert self.field.element_type is not None
+        elem_f = FieldSpec(name=self.field.name, type=self.field.element_type, endian=self.field.endian)
+        return self._scalar_encode_lines(elem_f, expr)
+
+    def elem_decode_stmt(self, lhs: str, ret_type: str) -> str:
+        assert self.field.element_type is not None
+        elem_f = FieldSpec(name=self.field.name, type=self.field.element_type, endian=self.field.endian)
+        return self._scalar_decode_lines(elem_f, lhs, ret_type)
+
+
+def _make_bitfield_render_ctx(
+    type_name: str,
+    field_name: str,
+    qualified_cpp_name: str,
+    underlying_type: BitfieldUnderlyingType,
+    bits: list[BitFieldMemberSpec],
+    description: str,
+    is_inline: bool,
+) -> BitFieldRenderCtx:
+    hex_digits = PRIMITIVE_INFO[underlying_type][0] * 2
+    sorted_bits = sorted(bits, key=lambda m: m.bit_offset)
+    member_ctxs: list[BitFieldMemberRenderCtx] = []
+    for m in sorted_bits:
+        max_v = (1 << m.bit_width) - 1
+        shifted_mask = max_v << m.bit_offset
+        hi_bit = m.bit_offset + m.bit_width - 1
+        range_str = f"Bit {m.bit_offset}" if m.bit_width == 1 else f"Bit {hi_bit}..{m.bit_offset}"
+        member_ctxs.append(
+            BitFieldMemberRenderCtx(
+                name=m.name,
+                bit_offset=m.bit_offset,
+                bit_width=m.bit_width,
+                bit_range_str=range_str,
+                mask_hex=f"0x{max_v:X}U",
+                mask_doc_hex=f"0x{shifted_mask:0{hex_digits}X}",
+                max_val=max_v,
+                description=m.description,
+            )
+        )
+    return BitFieldRenderCtx(
+        name=type_name,
+        field_name=field_name,
+        qualified_cpp_name=qualified_cpp_name,
+        underlying_type=underlying_type,
+        cpp_underlying=PRIMITIVE_INFO[underlying_type][3],
+        description=description,
+        is_inline=is_inline,
+        register_svg=_build_bit_register_svg(underlying_type, sorted_bits),
+        fields=member_ctxs,
+    )
+
+
+def _build_bit_register_svg(
+    underlying_type: BitfieldUnderlyingType,
+    sorted_bits: list[BitFieldMemberSpec],
+) -> str:
+    """Builds a theme-aware inline SVG hardware-style bit register diagram (MSB on left, LSB on right)."""
+    total_bits = PRIMITIVE_INFO[underlying_type][0] * 8
+    hex_digits = PRIMITIVE_INFO[underlying_type][0] * 2
+    row_bits = 8 if total_bits == 8 else 16
+    num_rows = total_bits // row_bits
+    cell_w = 88 if row_bits == 8 else 46
+    pad_x = 12
+    pad_y = 10
+    hdr_h = 24
+    body_h = 48
+    row_gap = 18
+    row_total_h = hdr_h + body_h
+    svg_w = pad_x * 2 + cell_w * row_bits
+    svg_h = pad_y * 2 + num_rows * row_total_h + (num_rows - 1) * row_gap
+
+    # Fill gaps with synthetic unassigned entries for complete bit coverage
+    full_segments: list[tuple[int, int, str, bool]] = []  # (offset, width, name, is_reserved)
+    cur = 0
+    for m in sorted_bits:
+        if m.bit_offset > cur:
+            full_segments.append((cur, m.bit_offset - cur, "unassigned", True))
+        is_res = m.name.lower().startswith("reserved")
+        full_segments.append((m.bit_offset, m.bit_width, m.name, is_res))
+        cur = m.bit_offset + m.bit_width
+    if cur < total_bits:
+        full_segments.append((cur, total_bits - cur, "unassigned", True))
+
+    parts: list[str] = [
+        f'<div class="icd-bit-register" style="margin: 0.75rem 0 1rem 0; overflow-x: auto;">'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w} {svg_h}" '
+        f'width="{svg_w}" style="max-width: 100%; height: auto; display: block; '
+        f'font-family: var(--md-code-font, ui-monospace, SFMono-Regular, Menlo, monospace);">'
+    ]
+
+    for row_idx in range(num_rows):
+        # Top row shows highest bits (e.g. 31..16), bottom row shows lowest bits (15..0)
+        row_low = (num_rows - 1 - row_idx) * row_bits
+        row_high = row_low + row_bits - 1
+        y0 = pad_y + row_idx * (row_total_h + row_gap)
+        yb = y0 + hdr_h
+
+        # Header background
+        parts.append(
+            f'<rect x="{pad_x}" y="{y0}" width="{cell_w * row_bits}" height="{hdr_h}" '
+            f'fill="currentColor" fill-opacity="0.07" stroke="currentColor" stroke-opacity="0.35" stroke-width="1"/>'
+        )
+
+        # Individual bit index cells (MSB at left col=0 -> bit=row_high, LSB at right -> bit=row_low)
+        for col in range(row_bits):
+            bit_num = row_high - col
+            cx = pad_x + col * cell_w
+            if col > 0:
+                parts.append(
+                    f'<line x1="{cx}" y1="{y0}" x2="{cx}" y2="{y0 + hdr_h}" '
+                    f'stroke="currentColor" stroke-opacity="0.2" stroke-width="1"/>'
+                )
+            bit_label = f"Bit {bit_num}" if row_bits == 8 else str(bit_num)
+            parts.append(
+                f'<text x="{cx + cell_w / 2:.1f}" y="{y0 + 16}" text-anchor="middle" '
+                f'fill="currentColor" fill-opacity="0.8" font-size="11" font-weight="600">{bit_label}</text>'
+            )
+
+        # Slice segments intersecting [row_low, row_high], ordered from MSB to LSB
+        row_segs: list[tuple[int, int, str, int, int, bool]] = []
+        for seg_off, seg_w, seg_name, is_res in full_segments:
+            seg_hi = seg_off + seg_w - 1
+            inter_lo = max(seg_off, row_low)
+            inter_hi = min(seg_hi, row_high)
+            if inter_lo <= inter_hi:
+                full_mask = ((1 << seg_w) - 1) << seg_off
+                row_segs.append((inter_lo, inter_hi, seg_name, seg_w, full_mask, is_res))
+        row_segs.sort(key=lambda item: item[1], reverse=True)
+
+        for inter_lo, inter_hi, seg_name, orig_w, full_mask, is_res in row_segs:
+            start_col = row_high - inter_hi
+            span_cols = inter_hi - inter_lo + 1
+            bx = pad_x + start_col * cell_w
+            bw = span_cols * cell_w
+
+            if is_res:
+                fill_attr = 'fill="currentColor" fill-opacity="0.04"'
+                text_opacity = "0.6"
+            else:
+                fill_attr = 'fill="#2563eb" fill-opacity="0.12"'
+                text_opacity = "0.95"
+
+            parts.append(
+                f'<rect x="{bx}" y="{yb}" width="{bw}" height="{body_h}" '
+                f'{fill_attr} stroke="currentColor" stroke-opacity="0.4" stroke-width="1"/>'
+            )
+
+            # Subtle dashed tick marks for multi-bit spans
+            for sub_c in range(1, span_cols):
+                tx = bx + sub_c * cell_w
+                parts.append(
+                    f'<line x1="{tx}" y1="{yb}" x2="{tx}" y2="{yb + 6}" '
+                    f'stroke="currentColor" stroke-opacity="0.25" stroke-width="1"/>'
+                )
+
+            esc_name = html.escape(seg_name)
+            font_sz = 11 if (bw < 80 and len(seg_name) > 8) else 12
+            parts.append(
+                f'<text x="{bx + bw / 2:.1f}" y="{yb + 22}" text-anchor="middle" '
+                f'fill="currentColor" fill-opacity="{text_opacity}" font-size="{font_sz}" font-weight="600">'
+                f"{esc_name}</text>"
+            )
+
+            sub_info = f"0x{full_mask:0{hex_digits}X} ({orig_w}b)"
+            parts.append(
+                f'<text x="{bx + bw / 2:.1f}" y="{yb + 39}" text-anchor="middle" '
+                f'fill="currentColor" fill-opacity="0.65" font-size="10">{sub_info}</text>'
+            )
+
+    parts.append("</svg></div>")
+    return "".join(parts)
+
+
+def _build_doc_fields(
+    spec: IcdSpec,
+    owner_name: str,
+    fields: list[FieldSpec],
+) -> list[DocFieldRow]:
     rows: list[DocFieldRow] = []
     cur_offset: int | None = 0
     for f in fields:
@@ -330,6 +528,11 @@ def _build_doc_fields(spec: IcdSpec, fields: list[FieldSpec]) -> list[DocFieldRo
             type_str = f"{f.element_type}[0..{f.max_length}] (先頭 {f.count_type} 件数)"
             endian_str = "-"
             range_str = f"最大 {f.max_length} 要素"
+        elif f.type == "bitfield":
+            nested_cpp = f"{owner_name}::{f.inline_type_name()}"
+            type_str = f"bitfield ({f.underlying_type}) / `{nested_cpp}`"
+            endian_str = "-" if min_sz == 1 else ("BE" if f.endian == "big" else "LE")
+            range_str = "インライン展開表を参照"
         else:
             type_str = f.type
             sz = min_sz
@@ -366,21 +569,6 @@ def _fmt_bit_block(start_bit: int, width_bits: int, label: str) -> str:
     return f'{start_bit}-{start_bit + width_bits - 1}: "{label}"'
 
 
-def _build_bitfield_packet_diagram(bf: BitFieldSpec) -> tuple[int, str]:
-    total_bits = PRIMITIVE_INFO[bf.underlying_type][0] * 8
-    sorted_members = sorted(bf.fields, key=lambda m: m.bit_offset)
-    lines: list[str] = ["packet-beta"]
-    cur = 0
-    for m in sorted_members:
-        if m.bit_offset > cur:
-            lines.append(_fmt_bit_block(cur, m.bit_offset - cur, "unassigned"))
-        lines.append(_fmt_bit_block(m.bit_offset, m.bit_width, m.name))
-        cur = m.bit_offset + m.bit_width
-    if cur < total_bits:
-        lines.append(_fmt_bit_block(cur, total_bits - cur, "unassigned"))
-    return total_bits, "\n".join(lines)
-
-
 def _append_scalar_packet_blocks(
     spec: IcdSpec,
     prefix: str,
@@ -395,11 +583,15 @@ def _append_scalar_packet_blocks(
             cur_bit = _append_scalar_packet_blocks(spec, f"{label_name}.", sf, cur_bit, lines)
         return cur_bit
 
-    sz_bytes = spec._type_max_size(f.type)
+    sz_bytes = spec._field_max_size(f)
     width_bits = sz_bytes * 8
-    if f.type in PRIMITIVE_INFO and sz_bytes > 1:
+    if f.type == "bitfield":
+        assert f.underlying_type is not None
+        end_tag = f" {f.endian.upper()}" if sz_bytes > 1 else ""
+        type_desc = f"bitfield:{f.underlying_type}{end_tag}"
+    elif f.type in PRIMITIVE_INFO and sz_bytes > 1:
         end_tag = "BE" if f.endian == "big" else "LE"
-        type_desc = f"{f.type}, {end_tag}"
+        type_desc = f"{f.type} {end_tag}"
     else:
         type_desc = f.type
     lines.append(_fmt_bit_block(cur_bit, width_bits, f"{label_name} ({type_desc})"))
@@ -407,7 +599,13 @@ def _append_scalar_packet_blocks(
 
 
 def _build_struct_packet_diagram(spec: IcdSpec, st: StructSpec) -> str:
-    lines: list[str] = ["packet-beta"]
+    total_sz = spec._type_max_size(st.name)
+    lines: list[str] = [
+        "---",
+        f'title: "{st.name} Struct ({total_sz} Bytes / {total_sz * 8} bits)"',
+        "---",
+        "packet-beta",
+    ]
     cur_bit = 0
     for f in st.fields:
         cur_bit = _append_scalar_packet_blocks(spec, "", f, cur_bit, lines)
@@ -417,20 +615,26 @@ def _build_struct_packet_diagram(spec: IcdSpec, st: StructSpec) -> str:
 def _build_message_packet_diagram(spec: IcdSpec, msg: MessageSpec) -> str:
     min_sz, max_sz = spec.message_min_max_size(msg)
     len_label = f"{min_sz}" if min_sz == max_sz else f"{min_sz}..{max_sz}"
+    frame_label = (
+        f"{min_sz + 10} Bytes" if min_sz == max_sz else f"{min_sz + 10}..{max_sz + 10} Bytes"
+    )
     lines: list[str] = [
+        "---",
+        f'title: "{msg.name} Frame (msg_id=0x{msg.msg_id:02X}, {msg.channel}, {frame_label})"',
+        "---",
         "packet-beta",
-        f'0-15: "sync (0x{spec.protocol.sync_word:04X}, BE)"',
-        f'16-23: "version ({spec.protocol.version})"',
-        f'24-31: "msg_id (0x{msg.msg_id:02X})"',
-        '32-47: "seq_num (uint16, BE)"',
-        f'48-63: "payload_len = {len_label} (uint16, BE)"',
+        f'0-15: "sync = 0x{spec.protocol.sync_word:04X} (2B BE)"',
+        f'16-23: "version = {spec.protocol.version} (1B)"',
+        f'24-31: "msg_id = 0x{msg.msg_id:02X} (1B)"',
+        '32-47: "seq_num (uint16 BE)"',
+        f'48-63: "payload_len = {len_label} (uint16 BE)"',
     ]
     cur_bit = 64
     for f in msg.fields:
         if f.type == "array":
             assert f.element_type is not None
             assert f.max_length is not None
-            lines.append(_fmt_bit_block(cur_bit, 8, f"{f.name}_count (uint8: 0..{f.max_length})"))
+            lines.append(_fmt_bit_block(cur_bit, 8, f"{f.name}_count (0..{f.max_length})"))
             cur_bit += 8
             elem_max_bytes = spec._type_max_size(f.element_type) * f.max_length
             lines.append(
@@ -444,8 +648,72 @@ def _build_message_packet_diagram(spec: IcdSpec, msg: MessageSpec) -> str:
         else:
             cur_bit = _append_scalar_packet_blocks(spec, "", f, cur_bit, lines)
 
-    lines.append(_fmt_bit_block(cur_bit, 16, "crc16 (CRC-16-CCITT, BE)"))
+    lines.append(_fmt_bit_block(cur_bit, 16, "crc16 (CRC-16-CCITT BE)"))
     return "\n".join(lines)
+
+
+def _collect_bitfields_for_fields(
+    spec: IcdSpec,
+    owner_name: str,
+    fields: list[FieldSpec],
+) -> tuple[list[BitFieldRenderCtx], list[BitFieldRenderCtx]]:
+    """Returns (inline_only_bitfields, all_expanded_bitfields_in_message)."""
+    inline_bfs: list[BitFieldRenderCtx] = []
+    expanded_bfs: list[BitFieldRenderCtx] = []
+
+    for f in fields:
+        resolved = spec.resolve_bitfield(f)
+        if resolved is not None:
+            tname, utype, bits, desc, is_inline = resolved
+            qual_cpp = f"{owner_name}::{tname}" if is_inline else tname
+            ctx = _make_bitfield_render_ctx(
+                type_name=tname,
+                field_name=f.name,
+                qualified_cpp_name=qual_cpp,
+                underlying_type=utype,
+                bits=bits,
+                description=desc,
+                is_inline=is_inline,
+            )
+            expanded_bfs.append(ctx)
+            if is_inline:
+                inline_bfs.append(ctx)
+        elif f.type in spec.struct_map():
+            st = spec.struct_map()[f.type]
+            _, sub_expanded = _collect_bitfields_for_fields(spec, st.name, st.fields)
+            for sub_ctx in sub_expanded:
+                expanded_bfs.append(
+                    BitFieldRenderCtx(
+                        name=sub_ctx.name,
+                        field_name=f"{f.name}.{sub_ctx.field_name}",
+                        qualified_cpp_name=sub_ctx.qualified_cpp_name,
+                        underlying_type=sub_ctx.underlying_type,
+                        cpp_underlying=sub_ctx.cpp_underlying,
+                        description=sub_ctx.description,
+                        is_inline=sub_ctx.is_inline,
+                        register_svg=sub_ctx.register_svg,
+                        fields=sub_ctx.fields,
+                    )
+                )
+        elif f.type == "array" and f.element_type in spec.struct_map():
+            st = spec.struct_map()[f.element_type]
+            _, sub_expanded = _collect_bitfields_for_fields(spec, st.name, st.fields)
+            for sub_ctx in sub_expanded:
+                expanded_bfs.append(
+                    BitFieldRenderCtx(
+                        name=sub_ctx.name,
+                        field_name=f"{f.name}[i].{sub_ctx.field_name}",
+                        qualified_cpp_name=sub_ctx.qualified_cpp_name,
+                        underlying_type=sub_ctx.underlying_type,
+                        cpp_underlying=sub_ctx.cpp_underlying,
+                        description=sub_ctx.description,
+                        is_inline=sub_ctx.is_inline,
+                        register_svg=sub_ctx.register_svg,
+                        fields=sub_ctx.fields,
+                    )
+                )
+
+    return inline_bfs, expanded_bfs
 
 
 def _build_lua_context(spec: IcdSpec) -> tuple[list[LuaProtoFieldDef], dict[str, str]]:
@@ -458,10 +726,10 @@ def _build_lua_context(spec: IcdSpec) -> tuple[list[LuaProtoFieldDef], dict[str,
             seen_vars.add(var_name)
             proto_fields.append(LuaProtoFieldDef(var_name=var_name, decl=decl))
 
-    # Register bitfield sub-fields once per bitfield type
+    # Register top-level shared bitfield sub-fields
     for bf in spec.bitfields:
         ctor = LUA_FIELD_CTOR[bf.underlying_type]
-        for member in bf.fields:
+        for member in bf.bits:
             mask = ((1 << member.bit_width) - 1) << member.bit_offset
             var = f"pf_bf_{bf.name}_{member.name}".lower()
             abbr = f"{prefix}.{bf.name.lower()}.{member.name}"
@@ -470,12 +738,13 @@ def _build_lua_context(spec: IcdSpec) -> tuple[list[LuaProtoFieldDef], dict[str,
 
     def gen_scalar_dissect(
         scope_prefix: str,
-        f_name: str,
-        type_name: str,
-        endian: str,
+        field_obj: FieldSpec,
         tree_var: str,
         indent: str,
     ) -> str:
+        f_name = field_obj.name
+        type_name = field_obj.type
+        endian = field_obj.endian
         add_fn = "add" if endian == "big" else "add_le"
         var = f"pf_{scope_prefix}_{f_name}".lower()
         abbr = f"{prefix}.{scope_prefix}.{f_name}".lower()
@@ -496,14 +765,24 @@ def _build_lua_context(spec: IcdSpec) -> tuple[list[LuaProtoFieldDef], dict[str,
             )
             return f"{indent}{tree_var}:{add_fn}({var}, tvbuf(cur, {sz}))\n{indent}cur = cur + {sz}"
 
-        if type_name in spec.bitfield_map():
-            bf = spec.bitfield_map()[type_name]
-            sz = PRIMITIVE_INFO[bf.underlying_type][0]
-            ctor = LUA_FIELD_CTOR[bf.underlying_type]
+        bf_resolved = spec.resolve_bitfield(field_obj)
+        if bf_resolved is not None:
+            tname, utype, bits, _, is_inline = bf_resolved
+            sz = PRIMITIVE_INFO[utype][0]
+            ctor = LUA_FIELD_CTOR[utype]
             register_pf(var, f'ProtoField.{ctor}("{abbr}", "{f_name}", base.HEX)')
             lines = [f"{indent}local bf_tree = {tree_var}:{add_fn}({var}, tvbuf(cur, {sz}))"]
-            for member in bf.fields:
-                m_var = f"pf_bf_{bf.name}_{member.name}".lower()
+            for member in bits:
+                if is_inline:
+                    mask = ((1 << member.bit_width) - 1) << member.bit_offset
+                    m_var = f"pf_ibf_{scope_prefix}_{f_name}_{member.name}".lower()
+                    m_abbr = f"{abbr}.{member.name}".lower()
+                    register_pf(
+                        m_var,
+                        f'ProtoField.{ctor}("{m_abbr}", "{member.name}", base.DEC, nil, 0x{mask:X})',
+                    )
+                else:
+                    m_var = f"pf_bf_{tname}_{member.name}".lower()
                 lines.append(f"{indent}bf_tree:{add_fn}({m_var}, tvbuf(cur, {sz}))")
             lines.append(f"{indent}cur = cur + {sz}")
             return "\n".join(lines)
@@ -511,14 +790,14 @@ def _build_lua_context(spec: IcdSpec) -> tuple[list[LuaProtoFieldDef], dict[str,
         if type_name in spec.struct_map():
             st = spec.struct_map()[type_name]
             sz = spec._type_max_size(type_name)
-            lines = [f'{indent}local st_tree = {tree_var}:add(proto, tvbuf(cur, {sz}), "{f_name} ({st.name})")']
+            lines = [
+                f'{indent}local st_tree = {tree_var}:add(proto, tvbuf(cur, {sz}), "{f_name} ({st.name})")'
+            ]
             for sf in st.fields:
                 lines.append(
                     gen_scalar_dissect(
                         f"{scope_prefix}_{f_name}",
-                        sf.name,
-                        sf.type,
-                        sf.endian,
+                        sf,
                         "st_tree",
                         indent,
                     )
@@ -541,21 +820,18 @@ def _build_lua_context(spec: IcdSpec) -> tuple[list[LuaProtoFieldDef], dict[str,
                 body_lines.append(f"        p_tree:add({cnt_var}, tvbuf(cur, 1))")
                 body_lines.append("        cur = cur + 1")
                 body_lines.append(f"        for idx = 1, cnt_{f.name} do")
+                elem_field = FieldSpec(name=f.name, type=f.element_type, endian=f.endian)
                 body_lines.append(
                     gen_scalar_dissect(
                         scope,
-                        f.name,
-                        f.element_type,
-                        f.endian,
+                        elem_field,
                         "p_tree",
                         "            ",
                     )
                 )
                 body_lines.append("        end")
             else:
-                body_lines.append(
-                    gen_scalar_dissect(scope, f.name, f.type, f.endian, "p_tree", "        ")
-                )
+                body_lines.append(gen_scalar_dissect(scope, f, "p_tree", "        "))
         msg_bodies[msg.name] = "\n".join(body_lines)
 
     return proto_fields, msg_bodies
@@ -586,41 +862,32 @@ def generate_all(
         for e in spec.enums
     ]
 
-    bitfields_ctx = []
-    for b in spec.bitfields:
-        bits_per_row, bf_diagram = _build_bitfield_packet_diagram(b)
-        bitfields_ctx.append(
-            BitFieldRenderCtx(
-                name=b.name,
-                underlying_type=b.underlying_type,
-                cpp_underlying=PRIMITIVE_INFO[b.underlying_type][3],
-                description=b.description,
-                bits_per_row=bits_per_row,
-                packet_diagram=bf_diagram,
-                fields=[
-                    BitFieldMemberRenderCtx(
-                        name=m.name,
-                        bit_offset=m.bit_offset,
-                        bit_width=m.bit_width,
-                        description=m.description,
-                        max_val=(1 << m.bit_width) - 1,
-                        mask_hex=f"0x{(1 << m.bit_width) - 1:X}U",
-                    )
-                    for m in b.fields
-                ],
+    bitfields_ctx = [
+        _make_bitfield_render_ctx(
+            type_name=b.name,
+            field_name=b.name,
+            qualified_cpp_name=b.name,
+            underlying_type=b.underlying_type,
+            bits=b.bits,
+            description=b.description,
+            is_inline=False,
+        )
+        for b in spec.bitfields
+    ]
+
+    structs_ctx = []
+    for st in spec.structs:
+        st_inline_bfs, _ = _collect_bitfields_for_fields(spec, st.name, st.fields)
+        structs_ctx.append(
+            StructRenderCtx(
+                name=st.name,
+                description=st.description,
+                packet_diagram=_build_struct_packet_diagram(spec, st),
+                inline_bitfields=st_inline_bfs,
+                fields=[CppFieldContext(spec, f) for f in st.fields],
+                doc_fields=_build_doc_fields(spec, st.name, st.fields),
             )
         )
-
-    structs_ctx = [
-        StructRenderCtx(
-            name=st.name,
-            description=st.description,
-            packet_diagram=_build_struct_packet_diagram(spec, st),
-            fields=[CppFieldContext(spec, f) for f in st.fields],
-            doc_fields=_build_doc_fields(spec, st.fields),
-        )
-        for st in spec.structs
-    ]
 
     lua_proto_fields, lua_msg_bodies = _build_lua_context(spec)
 
@@ -628,6 +895,14 @@ def generate_all(
     for msg in spec.messages:
         min_sz, max_sz = spec.message_min_max_size(msg)
         size_str = f"{min_sz} B (固定)" if min_sz == max_sz else f"{min_sz} 〜 {max_sz} B (可変)"
+        frame_size_str = (
+            f"{min_sz + 10} B (固定)"
+            if min_sz == max_sz
+            else f"{min_sz + 10} 〜 {max_sz + 10} B (可変)"
+        )
+        msg_inline_bfs, msg_expanded_bfs = _collect_bitfields_for_fields(
+            spec, msg.name, msg.fields
+        )
         messages_ctx.append(
             MessageRenderCtx(
                 name=msg.name,
@@ -636,9 +911,12 @@ def generate_all(
                 direction=msg.direction,
                 description=msg.description,
                 size_str=size_str,
+                frame_size_str=frame_size_str,
                 packet_diagram=_build_message_packet_diagram(spec, msg),
+                inline_bitfields=msg_inline_bfs,
+                expanded_bitfields=msg_expanded_bfs,
                 fields=[CppFieldContext(spec, f) for f in msg.fields],
-                doc_fields=_build_doc_fields(spec, msg.fields),
+                doc_fields=_build_doc_fields(spec, msg.name, msg.fields),
                 lua_dissect_body=lua_msg_bodies[msg.name],
             )
         )

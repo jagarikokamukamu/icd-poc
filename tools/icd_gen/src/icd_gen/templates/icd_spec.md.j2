@@ -1,9 +1,11 @@
+{% set sec = namespace(n=1) %}
 # {{ spec.protocol.name }} 通信仕様書 (ICD)
 
 !!! info "自動生成ドキュメント"
-    本ページおよびすべての `packet-beta` パケットレイアウト図は、単一情報源である `icd/device_protocol.yaml` から `icd-gen` によって自動生成されています。手動で編集しないでください。
+    本ページ内のパケットダイアグラム（Mermaid `packet-beta`）、ビットレジスタ割り当て図（SVG）、および各仕様表はすべて `icd/device_protocol.yaml` から `icd-gen` によって自動生成されています。
 
-## 1. プロトコル基本パラメータ
+## {{ sec.n }}. プロトコル基本パラメータ
+{% set sec.n = sec.n + 1 %}
 
 | 項目 | 設定値 | 備考 |
 | :--- | :--- | :--- |
@@ -15,19 +17,23 @@
 | 標準UDPポート | `{{ spec.protocol.default_udp_port }}` | 高周期テレメトリ配信 |
 | 誤り検出符号 | `{{ spec.protocol.crc }}` | 多項式 `0x1021`, 初期値 `0xFFFF`, 反転なし |
 
-## 2. 共通フレーム構造 (32-bit ワードレイアウト)
+## {{ sec.n }}. 共通フレーム構造 (32-bit RFC パケットダイアグラム)
+{% set sec.n = sec.n + 1 %}
 
-TCPストリームおよびUDPデータグラムの双方で同一のフレーム構造を使用します。
+TCPストリームおよびUDPデータグラムの双方で同一のフレーム構造（ヘッダ 8 Byte ＋ 可変長ペイロード `N` Byte ＋ CRC-16 2 Byte）を使用します。
 
 ```mermaid
+---
+title: "{{ spec.protocol.name }} Common Frame Layout (32-bit words)"
+---
 packet-beta
-0-15: "sync (0x{{ "%04X" | format(spec.protocol.sync_word) }}, BE)"
-16-23: "version (0x{{ "%02X" | format(spec.protocol.version) }})"
+0-15: "sync = 0x{{ "%04X" | format(spec.protocol.sync_word) }} (2B BE)"
+16-23: "version = {{ spec.protocol.version }} (1B)"
 24-31: "msg_id (uint8)"
-32-47: "seq_num (uint16, BE)"
-48-63: "payload_len = N (uint16, BE)"
+32-47: "seq_num (uint16 BE)"
+48-63: "payload_len = N (uint16 BE)"
 64-95: "payload (0 .. {{ spec.protocol.max_payload_size }} Byte, 電文別定義)"
-96-111: "crc16 (CRC-16-CCITT, BE)"
+96-111: "crc16 (CRC-16-CCITT BE)"
 ```
 
 | バイトオフセット | フィールド | サイズ | 型 / エンディアン | 説明 |
@@ -40,7 +46,9 @@ packet-beta
 | `8..8+N-1` | `payload` | `N` B | 可変 | 電文ごとのペイロード部 |
 | `8+N..8+N+1` | `crc16` | 2 B | `uint16` (BE) | オフセット `0` 〜 `8+N-1` に対する CRC-16-CCITT |
 
-## 3. 列挙型 (Enums)
+{% if enums %}
+## {{ sec.n }}. 列挙型 (Enums)
+{% set sec.n = sec.n + 1 %}
 
 {% for en in enums %}
 ### `{{ en.name }}` (`{{ en.underlying_type }}`)
@@ -54,32 +62,31 @@ packet-beta
 {% endfor %}
 
 {% endfor %}
+{% endif %}
+{% if bitfields %}
+## {{ sec.n }}. 共通ビットフィールド型 (Shared Bitfields)
+{% set sec.n = sec.n + 1 %}
 
-## 4. ビットフィールド型 (Bitfields)
+複数メッセージ間で共有されるトップレベル定義のビットフィールドです（各利用メッセージのセクション直下にも再展開されます）。
 
 {% for bf in bitfields %}
 ### `{{ bf.name }}` (`{{ bf.underlying_type }}`)
 
 {{ bf.description }}
 
-```mermaid
----
-config:
-  packet:
-    bitsPerRow: {{ bf.bits_per_row }}
----
-{{ bf.packet_diagram }}
-```
+{{ bf.register_svg }}
 
-| ビット範囲 | フィールド名 | ビット幅 | 説明 |
-| :--- | :--- | :--- | :--- |
+| ビット位置 | フィールド名 | ビット幅 | マスク (`Hex`) | 値域 | 説明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
 {% for f in bf.fields %}
-| `bit {{ f.bit_offset }}{% if f.bit_width > 1 %}..{{ f.bit_offset + f.bit_width - 1 }}{% endif %}` | `{{ f.name }}` | {{ f.bit_width }} bit | {{ f.description }} |
+| `{{ f.bit_range_str }}` | `{{ f.name }}` | {{ f.bit_width }} bit | `{{ f.mask_doc_hex }}` | `0 〜 {{ f.max_val }}` | {{ f.description }} |
 {% endfor %}
 
 {% endfor %}
-
-## 5. 複合構造体 (Structs)
+{% endif %}
+{% if structs %}
+## {{ sec.n }}. 複合構造体 (Structs)
+{% set sec.n = sec.n + 1 %}
 
 {% for st in structs %}
 ### `{{ st.name }}`
@@ -93,19 +100,19 @@ config:
 | 相対オフセット | フィールド名 | 型 | エンディアン | 値域制約 | 説明 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 {% for f in st.doc_fields %}
-| `{{ f.offset_str }}` | `{{ f.name }}` | `{{ f.type_str }}` | {{ f.endian_str }} | {{ f.range_str }} | {{ f.description }} |
+| `{{ f.offset_str }}` | `{{ f.name }}` | {{ f.type_str }} | {{ f.endian_str }} | {{ f.range_str }} | {{ f.description }} |
 {% endfor %}
 
 {% endfor %}
-
-## 6. 電文一覧とペイロード詳細
+{% endif %}
+## {{ sec.n }}. 電文一覧とフレーム詳細
 
 ### 電文サマリ
 
-| 電文名 | `msg_id` | チャネル | 方向 | ペイロード長 | 概要 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
+| 電文名 | `msg_id` | チャネル | 方向 | ペイロード長 | フレーム全長 | 概要 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 {% for msg in messages %}
-| `{{ msg.name }}` | `{{ "0x%02X" | format(msg.msg_id) }}` | `{{ msg.channel }}` | `{{ msg.direction }}` | {{ msg.size_str }} | {{ msg.description }} |
+| `{{ msg.name }}` | `{{ "0x%02X" | format(msg.msg_id) }}` | `{{ msg.channel }}` | `{{ msg.direction }}` | {{ msg.size_str }} | {{ msg.frame_size_str }} | {{ msg.description }} |
 {% endfor %}
 
 {% for msg in messages %}
@@ -115,17 +122,37 @@ config:
 
 - **チャネル**: `{{ msg.channel }}`
 - **通信方向**: `{{ msg.direction }}`
-- **ペイロードサイズ**: {{ msg.size_str }}
+- **ペイロード長**: {{ msg.size_str }}（フレーム全長: {{ msg.frame_size_str }}）
 - **概要**: {{ msg.description }}
+
+#### パケットダイアグラム (32-bit Word Layout)
 
 ```mermaid
 {{ msg.packet_diagram }}
 ```
 
+#### ペイロードフィールド定義
+
 | ペイロード内オフセット | フィールド名 | 型 | エンディアン | 値域 / 上限 | 説明 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 {% for f in msg.doc_fields %}
-| `{{ f.offset_str }}` | `{{ f.name }}` | `{{ f.type_str }}` | {{ f.endian_str }} | {{ f.range_str }} | {{ f.description }} |
+| `{{ f.offset_str }}` | `{{ f.name }}` | {{ f.type_str }} | {{ f.endian_str }} | {{ f.range_str }} | {{ f.description }} |
 {% endfor %}
 
+{% if msg.expanded_bitfields %}
+{% for bf in msg.expanded_bitfields %}
+#### ビットレジスタ詳細: `{{ bf.field_name }}` (`{{ bf.qualified_cpp_name }}`, `{{ bf.underlying_type }}`)
+
+{{ bf.description }}（左端がMSB、右端がLSB `Bit 0`）
+
+{{ bf.register_svg }}
+
+| ビット位置 | ビット名 | ビット幅 | マスク (`Hex`) | 値域 | 説明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+{% for f in bf.fields %}
+| `{{ f.bit_range_str }}` | `{{ f.name }}` | {{ f.bit_width }} bit | `{{ f.mask_doc_hex }}` | `0 〜 {{ f.max_val }}` | {{ f.description }} |
+{% endfor %}
+
+{% endfor %}
+{% endif %}
 {% endfor %}

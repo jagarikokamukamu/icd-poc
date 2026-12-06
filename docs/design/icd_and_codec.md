@@ -28,40 +28,33 @@ C/C++でバイナリプロトコルを実装する際、以下の手法は移植
 - **比較演算**: 自動生成される `operator==` は `params_count` の一致を確認した上で有効範囲 `0 .. params_count - 1` のみを比較します。
 - **フレーム長整合性検証**: デコード完了時に `ByteReader::empty()` を確認し、ヘッダの `payload_len` と `params_count` から定まる実バイト数に過不足があれば `ErrorCode::PayloadLengthMismatch` を返します。
 
-## 4. ワイヤー上のパケットレイアウト例 (`SensorTelemetry`)
+## 4. ビットフィールドのハイブリッド定義（インライン定義 ＋ 共通参照）
 
-以下は、Big-Endian標準フィールド・ABI非依存ビットフィールド（`StatusFlags`）・レガシー互換Little-Endianフィールド（`temperature_cdeg`）が混在する `SensorTelemetry` 電文（全28 Byte = 224 bit）のワイヤーレイアウトです。
+単一メッセージ固有のフラグ群をトップレベル型として切り出すと、スキーマ定義と仕様書の双方で視線の往復（スクロール）が発生します。本PoCのICDスキーマは以下のハイブリッド構成を採用しています。
+
+- **メッセージ内インライン定義 (`type: bitfield`)**: 単一電文内でのみ使用するビットフィールドは、メッセージの `fields` 内に `underlying_type` と `bits` を直接記述します。C++コード生成時はフィールド名（例: `status_flags`）から型名が自動導出され、メッセージ内のネスト構造体（`SensorTelemetry::StatusFlags`）として型安全に出力されます。また仕様書生成時は該当メッセージの直下にビットレジスタ図（MSB..LSB）と詳細表がインライン展開されます。
+- **トップレベル共通定義 (`bitfields:`)**: 複数電文で同一レイアウトを共有する場合のみトップレベルに定義し、型名参照で利用します。
+
+## 5. ワイヤー上のパケットレイアウト例 (`SensorTelemetry`)
+
+以下は、Big-Endian標準フィールド・インライン定義ビットフィールド（`SensorTelemetry::StatusFlags`）・レガシー互換Little-Endianフィールド（`temperature_cdeg`）が混在する `SensorTelemetry` 電文（全28 Byte = 224 bit）のワイヤーレイアウトです。
 
 ```mermaid
+---
+title: "SensorTelemetry Frame (msg_id=0x20, UDP, 28 Bytes)"
+---
 packet-beta
-0-15: "sync (0xAA55, BE)"
-16-23: "version (1)"
-24-31: "msg_id (0x20)"
-32-47: "seq_num (uint16, BE)"
-48-63: "payload_len = 18 (uint16, BE)"
-64-127: "timestamp_us (uint64, BE)"
-128-135: "status_flags (StatusFlags)"
+0-15: "sync = 0xAA55 (2B BE)"
+16-23: "version = 1 (1B)"
+24-31: "msg_id = 0x20 (1B)"
+32-47: "seq_num (uint16 BE)"
+48-63: "payload_len = 18 (uint16 BE)"
+64-127: "timestamp_us (uint64 BE)"
+128-135: "status_flags (bitfield:uint8)"
 136-143: "mode (DeviceMode)"
-144-159: "temperature_cdeg (int16, LE)"
-160-191: "position_mm (int32, BE)"
-192-207: "voltage_mv (uint16, BE)"
-208-223: "crc16 (CRC-16-CCITT, BE)"
-```
-
-`status_flags`（1 Byte）内部のビット割り当ては、C言語のビットフィールド構文を使わず以下のビット位置定義からシフト・マスク演算コードへ変換されます。
-
-```mermaid
----
-config:
-  packet:
-    bitsPerRow: 8
----
-packet-beta
-0: "power_good"
-1: "sensor_ready"
-2: "over_temp_warn"
-3: "comm_degraded"
-4-5: "active_bank"
-6-7: "reserved"
+144-159: "temperature_cdeg (int16 LE)"
+160-191: "position_mm (int32 BE)"
+192-207: "voltage_mv (uint16 BE)"
+208-223: "crc16 (CRC-16-CCITT BE)"
 ```
 
